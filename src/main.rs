@@ -98,6 +98,20 @@ fn shot(data: PathBuf, out: &str) -> anyhow::Result<()> {
     if g.screen != Screen::Game || !ok {
         anyhow::bail!("monde non affiché (voir la capture)");
     }
+    if let Some(p) = arg("--inv") {
+        // Écran d'inventaire, avec un objet pris en main (clic sur la 1re case de la barre).
+        g.toggle_inventory();
+        g.frame(&mut r);
+        g.press("inv:36", true);
+        std::thread::sleep(Duration::from_millis(400));
+        g.pointer = (r.size.0 as f32 * 0.7, r.size.1 as f32 * 0.3);
+        g.frame(&mut r);
+        let img = g.frame(&mut r).ok_or_else(|| anyhow::anyhow!("pas d'image"))?;
+        img.save(p)?;
+        g.press("inv:36", true);
+        std::thread::sleep(Duration::from_millis(300));
+        g.toggle_inventory();
+    }
     g.net.disconnect();
     Ok(())
 }

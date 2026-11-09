@@ -1,6 +1,7 @@
 pub mod assets;
 pub mod atlas;
 pub mod game;
+pub mod inv;
 pub mod items;
 pub mod light;
 pub mod mesh;
@@ -81,6 +82,7 @@ impl App {
             }
             KeyCode::Escape if down => g.escape(),
             KeyCode::KeyT | KeyCode::Enter if down => g.open_chat(),
+            KeyCode::KeyE if down => g.toggle_inventory(),
             KeyCode::Slash if down => {
                 g.open_chat();
                 g.type_text("/");
@@ -183,6 +185,9 @@ impl ApplicationHandler for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = (position.x as f32, position.y as f32);
+                if let Some(g) = &mut self.game {
+                    g.pointer = self.cursor;
+                }
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 if let Some(g) = &mut self.game {

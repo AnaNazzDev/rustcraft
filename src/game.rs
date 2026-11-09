@@ -40,6 +40,8 @@ pub enum Screen {
     Game,
     Chat,
     Pause,
+    /// Inventaire du joueur ou conteneur ouvert par le serveur (coffre, four…).
+    Inventory,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -98,6 +100,12 @@ pub struct Game {
     pub yaw: f32,
     pub pitch: f32,
     slot: u8,
+    /// Dernière position du pointeur (souris ou doigt), pour l'objet tenu dans l'inventaire.
+    pub pointer: (f32, f32),
+    /// Mode de clic tactile dans l'inventaire : 0 normal, 1 moitié (clic droit), 2 rapide (maj+clic).
+    inv_mode: u8,
+    /// L'écran d'inventaire a été ouvert par le serveur (coffre…).
+    inv_server: bool,
     // Monde
     anchor: Option<Vec3>,
     pending: HashSet<[i32; 3]>,
@@ -184,6 +192,9 @@ impl Game {
             yaw: 0.0,
             pitch: 0.0,
             slot: 0,
+            pointer: (0.0, 0.0),
+            inv_mode: 0,
+            inv_server: false,
             anchor: None,
             pending: HashSet::new(),
             in_flight: HashSet::new(),
@@ -489,6 +500,7 @@ impl Game {
 
     pub fn touch_start(&mut self, id: u64, x: f32, y: f32, w: f32) {
         self.touch_mode = true;
+        self.pointer = (x, y);
         let role = match self.zone_at(x, y) {
             Some(z) if z == "dpad" => {
                 self.update_dpad(x, y);
@@ -512,6 +524,7 @@ impl Game {
     }
 
     pub fn touch_move(&mut self, id: u64, x: f32, y: f32) {
+        self.pointer = (x, y);
         let Some(t) = self.touches.get(&id).cloned() else { return };
         match t {
             Touch::Look { start, sx, sy, lx, ly, mut moved, mining } => {
@@ -567,6 +580,16 @@ impl Game {
             "sprint" if down => self.keys.sprint = !self.keys.sprint,
             "chat" if down => self.open_chat(),
             "pause" if down => self.screen = Screen::Pause,
+            "inv" if down => self.toggle_inventory(),
+            "inv_close" if down => self.close_inventory(),
+            "inv_mode:1" if down => self.inv_mode = if self.inv_mode == 1 { 0 } else { 1 },
+            "inv_mode:2" if down => self.inv_mode = if self.inv_mode == 2 { 0 } else { 2 },
+            "inv_out" if down => self.inv_click(None, self.inv_mode != 1),
+            s if down && s.starts_with("inv:") => {
+                if let Ok(n) = s[4..].parse() {
+                    self.inv_click(Some(n), self.inv_mode != 1);
+                }
+            }
             _ if !down => {}
             s if s.starts_with("slot:") => {
                 if let Ok(n) = s[5..].parse() {
@@ -671,6 +694,7 @@ impl Game {
 
     pub fn escape(&mut self) {
         match self.screen {
+            Screen::Inventory => self.close_inventory(),
             Screen::Game => self.screen = Screen::Pause,
             Screen::Pause => self.screen = Screen::Game,
             Screen::Chat => {
@@ -686,6 +710,22 @@ impl Game {
     }
 
     pub fn mouse_click(&mut self, x: f32, y: f32, left: bool, down: bool) {
+        self.pointer = (x, y);
+        if self.screen == Screen::Inventory && !self.touch_mode {
+            if down {
+                match self.zone_at(x, y) {
+                    Some(z) if z.starts_with("inv:") => {
+                        if let Ok(n) = z[4..].parse() {
+                            self.inv_click(Some(n), left);
+                        }
+                    }
+                    Some(z) if z == "inv_out" => self.inv_click(None, left),
+                    Some(z) => self.press(&z, true),
+                    None => {}
+                }
+            }
+            return;
+        }
         if self.screen == Screen::Game && self.zone_at(x, y).is_none() || self.screen == Screen::Game && !self.touch_mode {
             if left {
                 self.keys.mine = down;
@@ -719,6 +759,7 @@ impl Game {
         }
         self.update_world(r);
         self.update_touches();
+        self.sync_inventory_screen();
         self.apply_controls();
 
         let t = (self.pos_time.elapsed().as_secs_f32() / 0.05).min(1.0);
@@ -734,7 +775,7 @@ impl Game {
             return r.render(&cam, Vec3::ZERO, [0.1, 0.1, 0.12, 1.0], (&[], &[]));
         };
         let mut ui = Ui::new(&loaded.ui, w, h);
-        let in_world = matches!(self.screen, Screen::Game | Screen::Chat | Screen::Pause) && self.anchor.is_some();
+        let in_world = matches!(self.screen, Screen::Game | Screen::Chat | Screen::Pause | Screen::Inventory) && self.anchor.is_some();
         match self.screen {
             Screen::Loading => {
                 ui.tiled("dirt", Rect::new(0.0, 0.0, w, h), 32.0 * ui.scale, 0x404040FF);
@@ -742,7 +783,10 @@ impl Game {
                 ui.text_centered(&msg, w / 2.0, h / 2.0, 8.0 * ui.scale, 0xFFFFFFFF);
             }
             Screen::Menu => self.draw_menu(&mut ui),
-            Screen::Game | Screen::Chat | Screen::Pause => self.draw_hud(&mut ui, in_world),
+            Screen::Game | Screen::Chat | Screen::Pause | Screen::Inventory => self.draw_hud(&mut ui, in_world),
+        }
+        if self.screen == Screen::Inventory {
+            self.draw_inventory(&mut ui);
         }
         if self.screen == Screen::Pause {
             let s = ui.scale;
@@ -823,6 +867,152 @@ impl Game {
     }
 
     /// Objets de la barre, cœurs, faim et expérience (positions du jeu, en pixels d'interface).
+    // ------------------------------------------------------------------
+    // Inventaire
+    // ------------------------------------------------------------------
+
+    pub fn toggle_inventory(&mut self) {
+        match self.screen {
+            Screen::Game if self.client().is_some() => {
+                self.screen = Screen::Inventory;
+                self.inv_server = false;
+                self.inv_mode = 0;
+                self.keys = Keys::default();
+                self.touches.clear();
+                self.dpad = (0.0, 0.0);
+            }
+            Screen::Inventory => self.close_inventory(),
+            _ => {}
+        }
+    }
+
+    fn close_inventory(&mut self) {
+        if let Some(c) = self.client() {
+            if let Ok(h) = c.get_inventory() {
+                h.close();
+            }
+        }
+        self.screen = Screen::Game;
+        self.inv_server = false;
+    }
+
+    /// Ouvre l'écran quand le serveur ouvre un conteneur, le ferme quand il le referme.
+    fn sync_inventory_screen(&mut self) {
+        let Some(c) = self.client() else { return };
+        let id = c.component::<azalea::entity::inventory::Inventory>().map(|i| i.id).unwrap_or(0);
+        if id != 0 && matches!(self.screen, Screen::Game | Screen::Chat) {
+            self.screen = Screen::Inventory;
+            self.inv_server = true;
+            self.inv_mode = 0;
+            self.keys = Keys::default();
+            self.touches.clear();
+            self.dpad = (0.0, 0.0);
+            self.focus = None;
+        } else if id == 0 && self.screen == Screen::Inventory && self.inv_server {
+            self.screen = Screen::Game;
+            self.inv_server = false;
+        }
+    }
+
+    /// Clic sur une case (None = hors de la fenêtre : jeter l'objet tenu).
+    fn inv_click(&mut self, slot: Option<usize>, left: bool) {
+        use azalea_inventory::operations::{PickupClick, QuickMoveClick};
+        let Some(c) = self.client() else { return };
+        let Ok(h) = c.get_inventory() else { return };
+        let quick = self.inv_mode == 2 || (!self.touch_mode && self.keys.sneak);
+        match slot {
+            None => h.click(if left { PickupClick::LeftOutside } else { PickupClick::RightOutside }),
+            Some(n) if quick => h.click(QuickMoveClick::Left { slot: n as u16 }),
+            Some(n) if left => h.left_click(n),
+            Some(n) => h.right_click(n),
+        }
+    }
+
+    fn draw_stack(ui: &mut Ui, stack: &azalea_inventory::ItemStack, r: Rect) {
+        if stack.is_empty() {
+            return;
+        }
+        let s = r.w / 16.0;
+        let name = format!("item:{}", stack.kind().to_str());
+        if !ui.sprite(&name, r, 0xFFFFFFFF) {
+            ui.fill(Rect::new(r.x + 4.0 * s, r.y + 4.0 * s, 8.0 * s, 8.0 * s), 0xFF00FFC0);
+        }
+        let n = stack.count();
+        if n > 1 {
+            let t = n.to_string();
+            let tw = ui.text_width(&t, 8.0 * s);
+            ui.text(&t, r.x + 17.0 * s - tw, r.y + 9.0 * s, 8.0 * s, 0xFFFFFFFF, true);
+        }
+    }
+
+    fn draw_inventory(&self, ui: &mut Ui) {
+        let Some(c) = self.client() else { return };
+        let Ok(inv) = c.component::<azalea::entity::inventory::Inventory>() else { return };
+        let menu = inv.menu().clone();
+        let carried = inv.carried.clone();
+        let title = inv.container_menu_title.as_ref().map(|t| t.to_string());
+        drop(inv);
+        let (w, h) = (ui.width, ui.height);
+        let lay = crate::inv::layout(&menu);
+        // Échelle : la fenêtre doit tenir en hauteur (et laisser la place aux boutons tactiles).
+        let room = if self.touch_mode { h - 30.0 * ui.scale } else { h };
+        let s = (room / lay.h).floor().clamp(1.0, ui.scale.max(1.0) + 1.0).min((w / (lay.w + 70.0)).floor().max(1.0));
+        ui.fill(Rect::new(0.0, 0.0, w, h), 0x000000A0);
+        ui.zone("inv_out", Rect::new(0.0, 0.0, w, h));
+        let x0 = ((w - lay.w * s) / 2.0).floor();
+        let y0 = ((h - lay.h * s) / 2.0).floor();
+        let tex = format!("container/{}", lay.tex);
+        for (src, dst) in &lay.parts {
+            ui.sprite_src(&tex, *src, 256.0, Rect::new(x0 + dst[0] * s, y0 + dst[1] * s, src[2] * s, src[3] * s), 0xFFFFFFFF);
+        }
+        ui.zone("inv_panel", Rect::new(x0, y0, lay.w * s, lay.h * s));
+        if let Some(t) = title {
+            ui.text(&t, x0 + 8.0 * s, y0 + 6.0 * s, 8.0 * s, 0x404040FF, false);
+        }
+        let hover = self.zones.iter().rev().find(|(_, r)| r.contains(self.pointer.0, self.pointer.1)).map(|(id, _)| id.clone());
+        for (i, sx, sy) in &lay.slots {
+            let r = Rect::new(x0 + sx * s, y0 + sy * s, 16.0 * s, 16.0 * s);
+            let id = format!("inv:{i}");
+            ui.zone(&id, Rect::new(r.x - s, r.y - s, 18.0 * s, 18.0 * s));
+            if let Some(st) = menu.slot(*i) {
+                Self::draw_stack(ui, st, r);
+            }
+            if !self.touch_mode && hover.as_deref() == Some(id.as_str()) {
+                ui.fill(r, 0xFFFFFF80);
+            }
+        }
+        // Infobulle : nom de l'objet survolé (souris).
+        if !self.touch_mode {
+            if let Some(n) = hover.as_deref().and_then(|z| z.strip_prefix("inv:")).and_then(|n| n.parse::<usize>().ok()) {
+                if let Some(st) = menu.slot(n).filter(|st| !st.is_empty()) {
+                    let t = item_label(st.kind().to_str());
+                    let tw = ui.text_width(&t, 8.0 * s);
+                    let (px, py) = (self.pointer.0 + 12.0 * s, self.pointer.1 - 12.0 * s);
+                    ui.fill(Rect::new(px - 3.0 * s, py - 3.0 * s, tw + 6.0 * s, 14.0 * s), 0x100010F0);
+                    ui.frame(Rect::new(px - 3.0 * s, py - 3.0 * s, tw + 6.0 * s, 14.0 * s), s, 0x5000FFA0);
+                    ui.text(&t, px, py, 8.0 * s, 0xFFFFFFFF, true);
+                }
+            }
+        }
+        // Boutons tactiles : modes de clic et fermeture.
+        if self.touch_mode {
+            let bs = ui.scale;
+            let bx = x0 + lay.w * s + 4.0 * bs;
+            ui.touch_button("inv_close", "X", Rect::new(bx, y0, 22.0 * bs, 18.0 * bs), false);
+            ui.touch_button("inv_mode:1", "1/2", Rect::new(bx, y0 + 22.0 * bs, 30.0 * bs, 18.0 * bs), self.inv_mode == 1);
+            ui.touch_button("inv_mode:2", ">>", Rect::new(bx, y0 + 44.0 * bs, 30.0 * bs, 18.0 * bs), self.inv_mode == 2);
+            if !carried.is_empty() {
+                let t = item_label(carried.kind().to_str());
+                ui.text_centered(&t, w / 2.0, y0 - 11.0 * bs, 8.0 * bs, 0xFFFFFFFF);
+            }
+        }
+        // Objet tenu : sous le pointeur.
+        if !carried.is_empty() {
+            let r = Rect::new(self.pointer.0 - 8.0 * s, self.pointer.1 - 8.0 * s, 16.0 * s, 16.0 * s);
+            Self::draw_stack(ui, &carried, r);
+        }
+    }
+
     fn draw_status(&self, ui: &mut Ui, client: &azalea::Client, hb: Rect) {
         use azalea::core::game_type::GameMode;
         let s = ui.scale;
@@ -830,20 +1020,8 @@ impl Game {
             let start = *menu.hotbar_slots_range().start();
             for i in 0..9 {
                 let Some(stack) = menu.slot(start + i) else { continue };
-                if stack.is_empty() {
-                    continue;
-                }
                 let r = Rect::new(hb.x + (3.0 + i as f32 * 20.0) * s, hb.y + 3.0 * s, 16.0 * s, 16.0 * s);
-                let name = format!("item:{}", stack.kind().to_str());
-                if !ui.sprite(&name, r, 0xFFFFFFFF) {
-                    ui.fill(Rect::new(r.x + 4.0 * s, r.y + 4.0 * s, 8.0 * s, 8.0 * s), 0xFF00FFC0);
-                }
-                let n = stack.count();
-                if n > 1 {
-                    let t = n.to_string();
-                    let tw = ui.text_width(&t, 8.0 * s);
-                    ui.text(&t, r.x + 17.0 * s - tw, r.y + 9.0 * s, 8.0 * s, 0xFFFFFFFF, true);
-                }
+                Self::draw_stack(ui, stack, r);
             }
         }
         let mode = client.component::<GameMode>().map(|g| *g).unwrap_or(GameMode::Survival);
@@ -962,6 +1140,9 @@ impl Game {
             ui.touch_button("sprint", ">>", Rect::new(pad.x + 2.0, pad.y + 2.0, b - 4.0, b - 4.0), self.keys.sprint);
             // Saut en bas à droite.
             ui.touch_button("jump", "Saut", Rect::new(w - 12.0 * s - b * 1.4, h - 12.0 * s - b * 1.4, b * 1.4, b * 1.4), self.keys.jump);
+            // Inventaire : bouton « … » à droite de la barre d'objets, comme Bedrock.
+            let hb = Rect::new(w / 2.0 - 91.0 * s, h - 22.0 * s, 182.0 * s, 22.0 * s);
+            ui.touch_button("inv", "...", Rect::new(hb.x + hb.w + 2.0 * s, hb.y, 22.0 * s, 22.0 * s), false);
             // Haut d'écran : chat et pause.
             ui.touch_button("chat", "Chat", Rect::new(w / 2.0 - 60.0 * s, 4.0 * s, 56.0 * s, 16.0 * s), false);
             ui.touch_button("pause", "II", Rect::new(w - 24.0 * s, 4.0 * s, 20.0 * s, 16.0 * s), false);
@@ -1028,4 +1209,14 @@ fn load_assets(data: &PathBuf, status: &Mutex<String>, rt: &tokio::runtime::Hand
         biomes: Default::default(),
     };
     Ok(Loaded { reg: Arc::new(reg), ui })
+}
+
+/// Nom lisible d'un objet (« diamond_sword » → « Diamond sword »).
+fn item_label(id: &str) -> String {
+    let t = id.trim_start_matches("minecraft:").replace('_', " ");
+    let mut c = t.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+        None => String::new(),
+    }
 }

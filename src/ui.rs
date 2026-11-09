@@ -34,6 +34,11 @@ impl UiAtlas {
                 pieces.push((s.to_string(), img));
             }
         }
+        for t in crate::inv::TEXTURES {
+            if let Some(img) = res.read_png(&format!("minecraft/textures/gui/container/{t}.png")) {
+                pieces.push((format!("container/{t}"), img));
+            }
+        }
         if let Some(img) = res.read_png("minecraft/textures/gui/title/background/panorama_0.png") {
             pieces.push(("panorama".into(), image::imageops::resize(&img, 256, 256, image::imageops::FilterType::Triangle)));
         }
@@ -212,6 +217,15 @@ impl<'a> Ui<'a> {
         if let Some(uv) = self.atlas.sprites.get(name).copied() {
             let f = frac.clamp(0.0, 1.0);
             self.quad(Rect::new(r.x, r.y, r.w * f, r.h), [uv[0], uv[1], uv[0] + (uv[2] - uv[0]) * f, uv[3]], rgba(color));
+        }
+    }
+
+    /// Morceau d'une texture de `size`×`size` pixels : `src` = (x, y, l, h) en pixels.
+    pub fn sprite_src(&mut self, name: &str, src: [f32; 4], size: f32, r: Rect, color: u32) {
+        if let Some(uv) = self.atlas.sprites.get(name).copied() {
+            let (du, dv) = ((uv[2] - uv[0]) / size, (uv[3] - uv[1]) / size);
+            let sub = [uv[0] + src[0] * du, uv[1] + src[1] * dv, uv[0] + (src[0] + src[2]) * du, uv[1] + (src[1] + src[3]) * dv];
+            self.quad(r, sub, rgba(color));
         }
     }
 
