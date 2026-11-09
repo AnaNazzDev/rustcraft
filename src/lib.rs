@@ -255,7 +255,11 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
     use winit::platform::android::EventLoopBuilderExtAndroid;
     android_logger::init_once(android_logger::Config::default().with_max_level(log::LevelFilter::Info).with_tag("rustcraft"));
     diag::init();
-    std::panic::set_hook(Box::new(|p| log::error!("PANIC : {p}")));
+    std::panic::set_hook(Box::new(|p| {
+        let th = std::thread::current().name().unwrap_or("?").to_string();
+        log::error!("PANIC ({th}) : {p}");
+        diag::set_panic(format!("({th}) {p}"));
+    }));
     // Dossier externe de l'appli (Android/data/fr.multiverse.rustcraft/files) :
     // on peut y déposer des resource packs depuis un PC ou un gestionnaire de fichiers.
     let data = app

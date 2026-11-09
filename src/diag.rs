@@ -14,11 +14,34 @@ static TRACE_ON: AtomicBool = AtomicBool::new(false);
 static TRACE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static RECV: AtomicUsize = AtomicUsize::new(0);
 static SENT: AtomicUsize = AtomicUsize::new(0);
+/// Dernier plantage (panic) : celui de la boucle ECS d'azalea tue sa tâche sans rien dire.
+static PANIC: Mutex<Option<String>> = Mutex::new(None);
+/// Dernier passage de la boucle ECS d'azalea (pour savoir si elle tourne encore).
+static BEAT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+pub fn set_panic(msg: String) {
+    *PANIC.lock() = Some(msg);
+}
+
+pub fn panic_msg() -> Option<String> {
+    PANIC.lock().clone()
+}
+
+pub fn beat() {
+    *BEAT.lock() = Some(std::time::Instant::now());
+}
+
+/// Secondes depuis le dernier passage de la boucle ECS (None : jamais passée).
+pub fn since_beat() -> Option<u64> {
+    BEAT.lock().map(|t| t.elapsed().as_secs())
+}
 
 /// Active ou coupe le journal détaillé (coûteux : à couper une fois en jeu).
 pub fn trace(on: bool) {
     if on {
         TRACE.lock().clear();
+        *PANIC.lock() = None;
+        *BEAT.lock() = None;
         RECV.store(0, Ordering::Relaxed);
         SENT.store(0, Ordering::Relaxed);
     }

@@ -273,6 +273,7 @@ impl Net {
                     Has<azalea::InConfigState>,
                     Has<azalea::InGameState>,
                 )>| {
+                    crate::diag::beat();
                     let Ok((tcp, login, auth, authed, config, game)) = q.get(entity) else { return };
                     let phase = if tcp {
                         "connexion TCP"
@@ -404,9 +405,15 @@ fn stuck_message(phase: &str, sock: &str, err: Option<String>) -> String {
             let sent = CONFIG.lock().sent.join(", ");
             let (recv_n, sent_n, lines) = crate::diag::trace_dump(5);
             let lines: Vec<String> = lines.iter().map(|l| l.chars().take(80).collect()).collect();
+            let ecs = match (crate::diag::panic_msg(), crate::diag::since_beat()) {
+                (Some(p), _) => format!("Moteur réseau PLANTÉ : {}\n", p.chars().take(300).collect::<String>()),
+                (None, Some(s)) if s > 2 => format!("Moteur réseau figé depuis {s} s.\n"),
+                (None, Some(_)) => "Moteur réseau actif.\n".to_string(),
+                (None, None) => "Moteur réseau jamais passé.\n".to_string(),
+            };
             let last = if last.is_empty() { "aucun".to_string() } else { last };
             format!(
-                "Connexion bloquée à l'étape « configuration » avec {sock}.{detail}\n\
+                "Connexion bloquée à l'étape « configuration » avec {sock}.{detail}\n{ecs}\
                  Reçus : {recv_n} paquets bruts ; config : {last}.\n\
                  Envoyés ({sent_n} bruts) : {sent}.\n{}",
                 lines.join("\n")
