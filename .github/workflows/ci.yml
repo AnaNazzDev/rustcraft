@@ -114,7 +114,13 @@ jobs:
           grep -E "^error|error:" -A8 build.log | head -100
           tail -3 build.log
           [ $code -eq 0 ] || exit $code
-          cp $(ls target/debug/apk/*.apk | head -1) emu.apk
+          cp $(ls target/debug/apk/*.apk | head -1) emu-raw.apk
+          BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
+          KS=$RUNNER_TEMP/emu.keystore
+          keytool -genkeypair -keystore $KS -storepass android -keypass android -alias emu -keyalg RSA -keysize 2048 -validity 30 -dname CN=emu -noprompt
+          $BT/zipalign -f 4 emu-raw.apk emu-al.apk
+          $BT/apksigner sign --ks $KS --ks-pass pass:android --out emu.apk emu-al.apk
+          $BT/apksigner verify -v emu.apk | head -4
       - name: Place disque
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift /usr/local/lib/node_modules /opt/hostedtoolcache/CodeQL /usr/local/share/boost
