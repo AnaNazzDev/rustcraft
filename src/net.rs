@@ -221,12 +221,12 @@ impl Net {
                 let st2 = st.clone();
                 let sock = resolved.socket;
                 tokio::task::spawn_local(async move {
-                    // 25 s sans avancer ; le délai repart tant que le code de conduite attend le joueur.
-                    let mut left = 25;
+                    // 40 s sans avancer ; le délai repart tant que le code de conduite attend le joueur.
+                    let mut left = 40;
                     while left > 0 {
                         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                         if CONFIG.lock().code_of_conduct.is_some() {
-                            left = 25;
+                            left = 40;
                         } else {
                             left -= 1;
                         }
@@ -402,10 +402,13 @@ fn stuck_message(phase: &str, sock: &str, err: Option<String>) -> String {
             seen.dedup();
             let last = seen.iter().rev().take(6).rev().copied().collect::<Vec<_>>().join(", ");
             let sent = CONFIG.lock().sent.join(", ");
-            let (recv_n, sent_n, lines) = crate::diag::trace_dump(8);
+            let (recv_n, sent_n, lines) = crate::diag::trace_dump(5);
+            let lines: Vec<String> = lines.iter().map(|l| l.chars().take(80).collect()).collect();
+            let last = if last.is_empty() { "aucun".to_string() } else { last };
             format!(
-                "Connexion bloquée à l'étape « configuration » avec {sock}. Derniers paquets : {last}.{detail}\n\
-                 Envoyés : {sent}\nPaquets bruts reçus {recv_n}, envoyés {sent_n}. Journal :\n{}",
+                "Connexion bloquée à l'étape « configuration » avec {sock}.{detail}\n\
+                 Reçus : {recv_n} paquets bruts ; config : {last}.\n\
+                 Envoyés ({sent_n} bruts) : {sent}.\n{}",
                 lines.join("\n")
             )
         }

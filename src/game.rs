@@ -1859,7 +1859,8 @@ fn wrap(s: &str, n: usize) -> Vec<String> {
 fn centered_lines(ui: &mut Ui, text: &str, cx: f32, y: f32, max_w: f32, size: f32, color: u32, up: bool) {
     let lines = wrap_text(ui, text, max_w, size);
     let step = size * 1.4;
-    let mut y = if up { y - step * (lines.len().saturating_sub(1)) as f32 } else { y };
+    // Vers le haut, sans sortir de l'écran.
+    let mut y = if up { (y - step * (lines.len().saturating_sub(1)) as f32).max(size * 0.5) } else { y };
     for l in &lines {
         ui.text_centered(l, cx, y, size, color);
         y += step;
