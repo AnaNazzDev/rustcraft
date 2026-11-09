@@ -18,7 +18,13 @@ jobs:
       - name: Paquets (Vulkan logiciel)
         run: sudo apt-get update -qq && sudo apt-get install -y -qq mesa-vulkan-drivers libvulkan1 libxkbcommon-dev > /dev/null
       - name: Compilation
-        run: cargo build --bin rustcraft 2>&1 | grep -E "^(warning: unused|error|  -->)|error\[" -A3 | head -150; test ${PIPESTATUS[0]} -eq 0
+        run: |
+          set +e
+          cargo build --bin rustcraft > build.log 2>&1
+          code=$?
+          grep -E "^error|^warning: unused" -A8 build.log | head -300
+          tail -3 build.log
+          exit $code
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -66,7 +72,12 @@ jobs:
         run: |
           export ANDROID_HOME=$ANDROID_SDK_ROOT
           export ANDROID_NDK_ROOT=$ANDROID_NDK_LATEST_HOME
-          cargo apk build --release --lib 2>&1 | grep -E "error|warning: unused|Finished|  -->" -A3 | head -150; test ${PIPESTATUS[0]} -eq 0
+          set +e
+          cargo apk build --release --lib > build.log 2>&1
+          code=$?
+          grep -E "^error|error:|^warning: unused" -A8 build.log | head -300
+          tail -5 build.log
+          [ $code -eq 0 ] || exit $code
           ls -la target/release/apk/
       - uses: actions/upload-artifact@v4
         with:
