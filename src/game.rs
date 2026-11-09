@@ -107,6 +107,8 @@ pub struct Game {
     skins: crate::skins::Skins,
     /// Liste des joueurs affichée (Tab maintenu, ou bouton tactile).
     pub show_tab: bool,
+    /// Skin du joueur local (personnage de l'inventaire).
+    my_skin: Option<crate::skins::Skin>,
     tab: Vec<TabEntry>,
     packs_dirty: bool,
     reloading: bool,
@@ -224,6 +226,7 @@ impl Game {
             pack_status: Arc::new(Mutex::new(None)),
             skins: Default::default(),
             show_tab: false,
+            my_skin: None,
             tab: Vec::new(),
             packs_dirty: false,
             reloading: false,
@@ -381,6 +384,14 @@ impl Game {
             self.ents.clear();
             return Vec::new();
         };
+        if let Ok(me) = client.component::<GameProfileComponent>() {
+            let custom = crate::skins::from_profile(&me.properties);
+            let uuid = me.uuid;
+            drop(me);
+            self.my_skin = custom
+                .and_then(|(url, slim)| self.skins.sprite(&url, &self.net.rt, &self.data).map(|sprite| crate::skins::Skin { sprite, slim }))
+                .or_else(|| Some(crate::skins::default_for(uuid)));
+        }
         let world_arc = client.world().ok();
         let min_y = world_arc.as_ref().map(|w| w.read().chunks.min_y()).unwrap_or(-64);
         let mut ecs = client.ecs.write();
@@ -1301,6 +1312,32 @@ impl Game {
             ui.sprite_src(&tex, *src, 256.0, Rect::new(x0 + dst[0] * s, y0 + dst[1] * s, src[2] * s, src[3] * s), 0xFFFFFFFF);
         }
         ui.zone("inv_panel", Rect::new(x0, y0, lay.w * s, lay.h * s));
+        if lay.tex == "inventory" {
+            // Personnage qui suit le pointeur (InventoryScreen.renderEntityInInventoryFollowsMouse).
+            let (bx, by, bw, bh) = (x0 + 26.0 * s, y0 + 8.0 * s, 49.0 * s, 70.0 * s);
+            let (cx, cy) = (bx + bw / 2.0, by + bh / 2.0);
+            let dx = ((self.pointer.0 - cx) / s / 40.0).atan();
+            let dy = ((self.pointer.1 - (cy - 25.0 * s)) / s / 40.0).atan();
+            let v = crate::entities::View {
+                kind: "player",
+                pos: Vec3::new(0.0, -0.9 - 0.0625, 0.0),
+                yaw: -dx * 40.0,
+                pitch: dy * 20.0,
+                width: 0.6,
+                height: 1.8,
+                limb: 0.0,
+                limb_amount: 0.0,
+                light: (15, 15),
+                icon: None,
+                seed: 0.0,
+                skin: self.my_skin.clone(),
+                baby: false,
+                variant: None,
+            };
+            let mut out = (std::mem::take(&mut ui.verts), std::mem::take(&mut ui.idx));
+            crate::entities::figure(&v, ui.atlas, (cx, cy), 30.0 * s, &mut out);
+            (ui.verts, ui.idx) = out;
+        }
         if let Some(t) = title {
             ui.text(&t, x0 + 8.0 * s, y0 + 6.0 * s, 8.0 * s, 0x404040FF, false);
         }

@@ -3,6 +3,7 @@
 //! comme une boîte de leur taille réelle.
 
 use crate::mesh::Vertex;
+use crate::render::UiVertex;
 use crate::ui::UiAtlas;
 use glam::{Mat4, Vec3};
 
@@ -215,6 +216,17 @@ fn vpart(pivot: [f32; 3], rot_x: f32, boxes: Vec<VBox>) -> Part {
         })
         .collect();
     Part { pivot: [px, 24.0 - py, -pz], rot_x, cubes, ..Default::default() }
+}
+
+/// Comme `vpart`, avec les rotations vanilla [x, y, z] (Y et Z changent de signe dans notre repère).
+fn vpart_r(pivot: [f32; 3], rot: [f32; 3], boxes: Vec<VBox>) -> Part {
+    Part { rot_yz: [-rot[1], -rot[2]], ..vpart(pivot, rot[0], boxes) }
+}
+
+/// Enfant d'une partie vanilla (pivot et rotation X du parent) : `pivot` est relatif au parent.
+fn vchild(parent: [f32; 3], parent_rx: f32, pivot: [f32; 3], rot: [f32; 3], boxes: Vec<VBox>) -> Part {
+    let abs = [parent[0] + pivot[0], parent[1] + pivot[1], parent[2] + pivot[2]];
+    Part { parent: Some(([parent[0], 24.0 - parent[1], -parent[2]], parent_rx)), ..vpart_r(abs, rot, boxes) }
 }
 
 const BODY_ROT: f32 = std::f32::consts::FRAC_PI_2;
@@ -594,6 +606,23 @@ fn generic_box(v: &View, atlas: &UiAtlas, out: &mut (Vec<Vertex>, Vec<u32>)) {
         let base = out.0.len() as u32;
         for p in corners {
             out.0.push(Vertex { pos: m.transform_point3(p).to_array(), uv: mid, color, light });
+        }
+        out.1.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+}
+
+/// Personnage de l'inventaire : le modèle projeté à plat (vue orthographique de face), faces triées
+/// de la plus lointaine à la plus proche. `center` : centre à l'écran ; `px` : pixels par bloc.
+pub fn figure(v: &View, atlas: &UiAtlas, center: (f32, f32), px: f32, out: &mut (Vec<UiVertex>, Vec<u32>)) {
+    let mut m = (Vec::new(), Vec::new());
+    build(std::slice::from_ref(v), atlas, &mut m);
+    let mut faces: Vec<(f32, usize)> = (0..m.0.len() / 4).map(|f| ((0..4).map(|i| m.0[f * 4 + i].pos[2]).sum::<f32>(), f)).collect();
+    faces.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (_, f) in faces {
+        let base = out.0.len() as u32;
+        for i in 0..4 {
+            let p = &m.0[f * 4 + i];
+            out.0.push(UiVertex { pos: [center.0 + p.pos[0] * px, center.1 - p.pos[1] * px], uv: p.uv, color: p.color });
         }
         out.1.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
