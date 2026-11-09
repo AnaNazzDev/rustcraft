@@ -74,6 +74,8 @@ pub struct Baked {
 #[derive(Default)]
 pub struct TextureList {
     pub names: Vec<String>,
+    /// Textures marquées « force_translucent » par un modèle.
+    pub forced_translucent: Vec<u32>,
     index: HashMap<String, u32>,
 }
 
@@ -144,7 +146,20 @@ impl<'a> ModelBaker<'a> {
             let Some(json) = self.model(&m) else { break };
             if let Some(t) = json.get("textures").and_then(|t| t.as_object()) {
                 for (k, v) in t {
-                    if let Some(s) = v.as_str() {
+                    // 26.x : une texture peut être {"sprite": "...", "force_translucent": true}
+                    let (s, forced) = match v {
+                        Value::String(s) => (Some(s.as_str()), false),
+                        Value::Object(o) => (
+                            o.get("sprite").and_then(|s| s.as_str()),
+                            o.get("force_translucent").and_then(|b| b.as_bool()).unwrap_or(false),
+                        ),
+                        _ => (None, false),
+                    };
+                    if let Some(s) = s {
+                        if forced && !s.starts_with('#') {
+                            let i = self.textures.get(s);
+                            self.textures.forced_translucent.push(i);
+                        }
                         textures.entry(k.clone()).or_insert_with(|| s.to_string());
                     }
                 }

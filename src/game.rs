@@ -960,7 +960,12 @@ fn load_assets(data: &PathBuf, status: &Mutex<String>, rt: &tokio::runtime::Hand
         }
     }
     *status.lock() = "Assemblage des textures…".into();
-    let atlas = Atlas::build(&res, &baker.textures.names);
+    let mut atlas = Atlas::build(&res, &baker.textures.names);
+    for &t in &baker.textures.forced_translucent {
+        if let Some(v) = atlas.translucent.get_mut(t as usize) {
+            *v = true;
+        }
+    }
     for b in baked.iter_mut() {
         models::finalize(b, &atlas.opaque, &atlas.translucent);
     }
