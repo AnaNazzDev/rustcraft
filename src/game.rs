@@ -1311,7 +1311,7 @@ impl Game {
         if !status.is_empty() {
             centered_lines(ui, &status, w / 2.0, y, w * 0.9, 8.0 * s, 0xFFFF55FF, false);
         }
-        let ver = format!("Rustcraft {}  ·  usage privé", env!("CARGO_PKG_VERSION"));
+        let ver = format!("Rustcraft {}  ·  usage privé  ·  {}", env!("CARGO_PKG_VERSION"), crate::diag::startup());
         ui.text(&ver, 2.0 * s, h - 10.0 * s, 8.0 * s, 0xFFFFFF90, true);
     }
 

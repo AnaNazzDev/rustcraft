@@ -413,9 +413,10 @@ fn stuck_message(phase: &str, sock: &str, err: Option<String>) -> String {
             };
             let last = if last.is_empty() { "aucun".to_string() } else { last };
             format!(
-                "Connexion bloquée à l'étape « configuration » avec {sock}.{detail}\n{ecs}\
+                "Connexion bloquée à l'étape « configuration » avec {sock}.{detail}\n{}\n{ecs}\
                  Reçus : {recv_n} paquets bruts ; config : {last}.\n\
                  Envoyés ({sent_n} bruts) : {sent}.\n{}",
+                crate::diag::startup(),
                 lines.join("\n")
             )
         }

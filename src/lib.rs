@@ -253,6 +253,8 @@ pub fn run(event_loop: EventLoop<()>, data: PathBuf) {
 #[no_mangle]
 fn android_main(app: winit::platform::android::activity::AndroidApp) {
     use winit::platform::android::EventLoopBuilderExtAndroid;
+    // En tout premier : couper les pointeurs marqués d'Android (voir diag::disable_heap_tagging).
+    let (tag_before, tag_after, mallopt_ret) = diag::disable_heap_tagging();
     android_logger::init_once(android_logger::Config::default().with_max_level(log::LevelFilter::Info).with_tag("rustcraft"));
     diag::init();
     std::panic::set_hook(Box::new(|p| {
@@ -267,6 +269,13 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
         .or_else(|| app.internal_data_path())
         .unwrap_or_else(|| PathBuf::from("/data/local/tmp/rustcraft"));
     log::info!("démarrage {} : données dans {}", env!("CARGO_PKG_VERSION"), data.display());
+    let nbt = match diag::nbt_selftest() {
+        Ok(()) => "NBT ok".to_string(),
+        Err(e) => format!("NBT EN PANNE : {e}"),
+    };
+    let startup = format!("pointeurs {tag_before:#04x}→{tag_after:#04x} (mallopt {mallopt_ret}) · {nbt}");
+    log::info!("démarrage : {startup}");
+    diag::set_startup(startup);
     let event_loop = EventLoop::builder().with_android_app(app).build().expect("event loop");
     run(event_loop, data);
 }

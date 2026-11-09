@@ -131,3 +131,69 @@ impl<S: Subscriber> Layer<S> for Capture {
 pub fn init() {
     let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry().with(Capture));
 }
+
+/// Bilan du démarrage (pointeurs marqués + test NBT), affiché sous le menu.
+static STARTUP: Mutex<String> = Mutex::new(String::new());
+
+pub fn startup() -> String {
+    STARTUP.lock().clone()
+}
+
+pub fn set_startup(s: String) {
+    *STARTUP.lock() = s;
+}
+
+/// Android 11+ (appli 64 bits, targetSdk ≥ 30) met un marqueur dans l'octet haut des
+/// pointeurs du tas (« Tagged Pointers », TBI). simdnbt range le type de chaque tag dans
+/// ce même octet (`(kind << 56) | ptr`) : avec un pointeur marqué, le type lu est faux
+/// et la lecture des registres (biomes…) plante en configuration. On coupe le marquage
+/// (mallopt M_BIONIC_SET_HEAP_TAGGING_LEVEL = NONE, API 31+) : les nouveaux pointeurs
+/// n'ont plus de marqueur, et bionic retire toujours celui des anciens à leur libération.
+/// Renvoie l'octet haut d'une allocation avant et après.
+#[cfg(target_os = "android")]
+pub fn disable_heap_tagging() -> (u8, u8, i32) {
+    extern "C" {
+        fn mallopt(param: i32, value: i32) -> i32;
+    }
+    const M_BIONIC_SET_HEAP_TAGGING_LEVEL: i32 = -204;
+    const M_HEAP_TAGGING_LEVEL_NONE: i32 = 0;
+    let top = || {
+        let b = Box::new(0u64);
+        (std::ptr::addr_of!(*b) as usize >> 56) as u8
+    };
+    let before = top();
+    let ret = unsafe { mallopt(M_BIONIC_SET_HEAP_TAGGING_LEVEL, M_HEAP_TAGGING_LEVEL_NONE) };
+    (before, top(), ret)
+}
+
+/// Aller-retour NBT fait comme azalea pour les registres : écriture, lecture « borrow »
+/// de simdnbt (celle qui range des pointeurs), puis retour en owned.
+pub fn nbt_selftest() -> Result<(), String> {
+    use simdnbt::owned::{NbtCompound, NbtList, NbtTag};
+    let c = NbtCompound::from_values(vec![
+        ("effects".into(), NbtTag::String("minecraft:plains".into())),
+        ("temperature".into(), NbtTag::Float(0.8)),
+        ("seed".into(), NbtTag::Long(1_234_567_890_123)),
+        ("scale".into(), NbtTag::Double(0.25)),
+        ("ids".into(), NbtTag::IntArray(vec![1, 2, 3])),
+        ("bits".into(), NbtTag::LongArray(vec![-1, 7])),
+        ("raw".into(), NbtTag::ByteArray(vec![1, 2])),
+        ("names".into(), NbtTag::List(NbtList::String(vec!["a".into(), "b".into()]))),
+        ("sub".into(), NbtTag::Compound(NbtCompound::from_values(vec![("x".into(), NbtTag::String("y".into()))]))),
+    ]);
+    let mut bytes = Vec::new();
+    c.write(&mut bytes);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let b = simdnbt::borrow::read_compound(&mut std::io::Cursor::new(&bytes[..])).map_err(|e| format!("{e:?}"))?;
+        Ok::<_, String>(simdnbt::borrow::NbtCompound::from(&b).to_owned())
+    }));
+    match r {
+        Ok(Ok(back)) if back == c => Ok(()),
+        Ok(Ok(_)) => Err("valeurs différentes".into()),
+        Ok(Err(e)) => Err(e),
+        Err(_) => {
+            let p = PANIC.lock().take().unwrap_or_default();
+            Err(format!("plantage {p}"))
+        }
+    }
+}
