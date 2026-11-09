@@ -68,8 +68,20 @@ fn shot(data: PathBuf, out: &str) -> anyhow::Result<()> {
     g.connect(true);
     let wait: u64 = arg("--wait").and_then(|v| v.parse().ok()).unwrap_or(20);
     let t1 = Instant::now();
+    let coc_shot = arg("--coc");
     while t1.elapsed() < Duration::from_secs(wait) {
-        g.frame(&mut r);
+        let img = g.frame(&mut r);
+        // Code de conduite du serveur : capture de l'écran puis « Accepter ».
+        if rustcraft::net::CONFIG.lock().code_of_conduct.is_some() {
+            std::thread::sleep(Duration::from_millis(300));
+            if let (Some(p), Some(_)) = (&coc_shot, &img) {
+                if let Some(img) = g.frame(&mut r) {
+                    img.save(p)?;
+                }
+            }
+            eprintln!("code de conduite affiché : accepté");
+            g.press("coc_accept", true);
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
     if let Some(cmds) = arg("--chat") {

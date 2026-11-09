@@ -1032,6 +1032,11 @@ impl Game {
                 self.net.disconnect();
                 self.screen = Screen::Menu;
             }
+            "coc_accept" => self.net.answer_code_of_conduct(true),
+            "coc_refuse" => {
+                self.net.answer_code_of_conduct(false);
+                self.screen = Screen::Menu;
+            }
             "rd_minus" => self.cfg.render_distance = (self.cfg.render_distance - 2).max(2),
             "rd_plus" => self.cfg.render_distance = (self.cfg.render_distance + 2).min(24),
             "send" => self.send_chat(),
@@ -1616,6 +1621,20 @@ impl Game {
         let (w, h, s) = (ui.width, ui.height, ui.scale);
         if !in_world {
             ui.tiled("dirt", Rect::new(0.0, 0.0, w, h), 32.0 * s, 0x404040FF);
+            let coc = crate::net::CONFIG.lock().code_of_conduct.clone();
+            if let Some(text) = coc {
+                // Code de conduite du serveur : à lire puis accepter, comme dans le jeu officiel.
+                ui.text_centered("Code de conduite du serveur", w / 2.0, 12.0 * s, 8.0 * s, 0xFFFF80FF);
+                let lines = wrap_text(ui, &text, w * 0.84, 8.0 * s);
+                let max = ((h - 70.0 * s) / (10.0 * s)).max(1.0) as usize;
+                for (i, l) in lines.iter().take(max).enumerate() {
+                    ui.text(l, w * 0.08, 30.0 * s + i as f32 * 10.0 * s, 8.0 * s, 0xFFFFFFFF, true);
+                }
+                let y = h - 30.0 * s;
+                ui.button("coc_accept", "Accepter", Rect::new(w / 2.0 - 105.0 * s, y, 100.0 * s, 20.0 * s), false);
+                ui.button("coc_refuse", "Refuser", Rect::new(w / 2.0 + 5.0 * s, y, 100.0 * s, 20.0 * s), false);
+                return;
+            }
             let status = self.net.state.lock().status.clone();
             let msg = if status.is_empty() { "Chargement du terrain…".to_string() } else { status };
             ui.text_centered(&msg, w / 2.0, h / 2.0 - 10.0 * s, 8.0 * s, 0xFFFFFFFF);
@@ -1829,6 +1848,24 @@ fn wrap(s: &str, n: usize) -> Vec<String> {
                 line.push(' ');
             }
             line.push_str(&word);
+        }
+        out.push(line);
+    }
+    out
+}
+
+/// Découpe un texte en lignes de largeur `max_w` (mots entiers, sauts de ligne conservés).
+fn wrap_text(ui: &Ui, text: &str, max_w: f32, size: f32) -> Vec<String> {
+    let mut out = Vec::new();
+    for para in text.lines() {
+        let mut line = String::new();
+        for word in para.split_whitespace() {
+            let cand = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+            if !line.is_empty() && ui.text_width(&cand, size) > max_w {
+                out.push(std::mem::replace(&mut line, word.to_string()));
+            } else {
+                line = cand;
+            }
         }
         out.push(line);
     }

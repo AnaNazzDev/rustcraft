@@ -58,6 +58,16 @@ pub struct SoundReq {
 
 pub type Shared = Arc<Mutex<NetState>>;
 
+/// Ce qu'on a vu pendant la phase de configuration (diagnostic, code de conduite à accepter).
+/// À part de NetState : rempli depuis l'ECS, lu par l'interface.
+pub struct ConfigInfo {
+    pub seen: Vec<&'static str>,
+    /// Code de conduite envoyé par le serveur, en attente de la réponse du joueur.
+    pub code_of_conduct: Option<String>,
+}
+
+pub static CONFIG: Mutex<ConfigInfo> = Mutex::new(ConfigInfo { seen: Vec::new(), code_of_conduct: None });
+
 #[derive(Serialize, Deserialize, Default)]
 struct AuthCache {
     refresh_token: String,
@@ -186,6 +196,11 @@ impl Net {
             log::info!("{address} -> {}", resolved.socket);
             crate::diag::clear();
             {
+                let mut c = CONFIG.lock();
+                c.seen.clear();
+                c.code_of_conduct = None;
+            }
+            {
                 let mut s = st.lock();
                 s.phase = "connexion TCP";
                 s.status = format!("Connexion à {address} ({})…", resolved.socket);
@@ -202,7 +217,16 @@ impl Net {
                 let st2 = st.clone();
                 let sock = resolved.socket;
                 tokio::task::spawn_local(async move {
-                    tokio::time::sleep(std::time::Duration::from_secs(25)).await;
+                    // 25 s sans avancer ; le délai repart tant que le code de conduite attend le joueur.
+                    let mut left = 25;
+                    while left > 0 {
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        if CONFIG.lock().code_of_conduct.is_some() {
+                            left = 25;
+                        } else {
+                            left -= 1;
+                        }
+                    }
                     let mut s = st2.lock();
                     if s.status.starts_with("Connexion à") {
                         s.status = stuck_message(s.phase, &sock.to_string(), crate::diag::last());
@@ -220,6 +244,9 @@ impl Net {
                 use azalea::app::Update;
                 use azalea::ecs::message::MessageReader;
                 use azalea::ecs::query::Has;
+                use azalea::packet::config::ReceiveConfigPacketEvent;
+                use azalea::protocol::packets::config::ClientboundConfigPacket;
+                use azalea::protocol::packets::ProtocolPacket;
                 use azalea::ecs::schedule::Schedules;
                 use azalea::ecs::system::Query;
                 use azalea::packet::game::ResourcePackEvent;
@@ -275,9 +302,28 @@ impl Net {
                         }
                     }
                 };
+                // Paquets de configuration : relevé pour le diagnostic, et code de conduite
+                // (azalea l'ignore, alors que le serveur attend qu'on l'accepte pour continuer).
+                let cfg_sys = move |mut ev: MessageReader<ReceiveConfigPacketEvent>| {
+                    for e in ev.read() {
+                        if e.entity != entity {
+                            continue;
+                        }
+                        let mut c = CONFIG.lock();
+                        c.seen.push(e.packet.name());
+                        if c.seen.len() > 40 {
+                            c.seen.remove(0);
+                        }
+                        if let ClientboundConfigPacket::CodeOfConduct(p) = &*e.packet {
+                            log::info!("code de conduite reçu ({} caractères)", p.code_of_conduct.len());
+                            c.code_of_conduct = Some(p.code_of_conduct.clone());
+                        }
+                    }
+                };
                 let mut ecs = client.ecs.write();
                 let mut schedules = ecs.resource_mut::<Schedules>();
                 schedules.add_systems(Update, sys);
+                schedules.add_systems(Update, cfg_sys);
                 schedules.add_systems(Update, phase);
             }
             while let Some(ev) = rx.recv().await {
@@ -287,6 +333,22 @@ impl Net {
             s.connected = false;
             s.client = None;
         })));
+    }
+
+    /// Réponse au code de conduite du serveur : accepter le fait continuer, refuser déconnecte.
+    pub fn answer_code_of_conduct(&self, accept: bool) {
+        CONFIG.lock().code_of_conduct = None;
+        if !accept {
+            self.disconnect();
+            return;
+        }
+        let client = self.state.lock().client.clone();
+        if let Some(c) = client {
+            use azalea::packet::config::SendConfigPacketEvent;
+            use azalea::protocol::packets::config::ServerboundAcceptCodeOfConduct;
+            log::info!("code de conduite accepté");
+            c.ecs.write().trigger(SendConfigPacketEvent::new(c.entity, ServerboundAcceptCodeOfConduct));
+        }
     }
 
     pub fn disconnect(&self) {
@@ -307,6 +369,12 @@ fn stuck_message(phase: &str, sock: &str, err: Option<String>) -> String {
             "Pas de réponse de {sock} : serveur éteint, mauvais port, ou réseau (Wi-Fi) qui bloque ce port.{detail}"
         ),
         "authentification Mojang" => format!("Authentification Mojang trop longue (session.minecraft.net).{detail}"),
+        "configuration" => {
+            let mut seen = CONFIG.lock().seen.clone();
+            seen.dedup();
+            let last = seen.iter().rev().take(6).rev().copied().collect::<Vec<_>>().join(", ");
+            format!("Connexion bloquée à l'étape « configuration » avec {sock}. Derniers paquets : {last}.{detail}")
+        }
         _ => format!("Connexion bloquée à l'étape « {phase} » avec {sock}.{detail}"),
     }
 }

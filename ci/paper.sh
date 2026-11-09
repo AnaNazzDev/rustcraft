@@ -35,7 +35,11 @@ gamemode=creative
 resource-pack=http://127.0.0.1:8765/pack.zip
 resource-pack-sha1=$(cat ../pack-www/sha1)
 require-resource-pack=true
+enable-code-of-conduct=true
 P
+# Code de conduite (comme Hypixel) : le client doit l'accepter pour finir la configuration.
+mkdir -p codeofconduct
+printf 'Code de conduite de test Rustcraft.\nSoyez respectueux envers les autres joueurs.\nPas de triche.\n' | tee codeofconduct/en_us.txt > codeofconduct/fr_fr.txt
 # Bot opérateur : UUID hors ligne = UUID v3 de "OfflinePlayer:Bot"
 python3 - <<'U'
 import hashlib, json, uuid
