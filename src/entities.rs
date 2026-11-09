@@ -23,7 +23,7 @@ pub struct View {
 }
 
 /// Textures d'entités chargées dans l'atlas d'interface (nom → chemin).
-pub const TEXTURES: [(&str, &str); 11] = [
+pub const TEXTURES: [(&str, &str); 12] = [
     ("entity/pig", "entity/pig/pig_temperate"),
     ("entity/cow", "entity/cow/cow_temperate"),
     ("entity/sheep", "entity/sheep/sheep"),

@@ -307,7 +307,6 @@ impl Game {
     fn gather_entities(&mut self, anchor: Vec3) -> Vec<crate::entities::View> {
         use azalea::ecs::prelude::{Entity, With, Without};
         use azalea::entity::{dimensions::EntityDimensions, Dead, EntityKindComponent, LocalEntity, LookDirection, Position};
-        use azalea::registry::Registry;
         use azalea::world::WorldName;
         let Some(client) = self.client() else {
             self.ents.clear();
