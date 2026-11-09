@@ -10,6 +10,7 @@ pub mod mesh;
 pub mod models;
 pub mod net;
 pub mod render;
+pub mod serverpack;
 pub mod ui;
 
 use game::Game;

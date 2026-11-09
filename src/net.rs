@@ -31,6 +31,10 @@ pub struct NetState {
     pub light_changes: Vec<([i32; 3], std::time::Instant)>,
     /// Heure du monde (ticks de l'horloge principale), son débit et l'instant de réception.
     pub day_time: Option<(u64, f32, std::time::Instant)>,
+    /// Resource packs proposés par le serveur (azalea répond « accepté » tout seul).
+    pub pack_requests: Vec<crate::serverpack::PackRequest>,
+    /// Retraits de packs demandés par le serveur (None = tous).
+    pub pack_pops: Vec<Option<String>>,
 }
 
 pub type Shared = Arc<Mutex<NetState>>;
@@ -164,6 +168,22 @@ impl Net {
                 s.client = Some(client.clone());
                 s.world_reset = true;
             }
+            // Les packs proposés pendant la configuration n'arrivent pas en événement : on
+            // ajoute un système à l'ECS du client pour les relever (avant la fin de la connexion).
+            {
+                use azalea::app::Update;
+                use azalea::ecs::message::MessageReader;
+                use azalea::ecs::schedule::Schedules;
+                use azalea::packet::game::ResourcePackEvent;
+                let st2 = st.clone();
+                let sys = move |mut ev: MessageReader<ResourcePackEvent>| {
+                    for e in ev.read() {
+                        log::info!("pack proposé par le serveur : {} (obligatoire : {})", e.url, e.required);
+                        st2.lock().pack_requests.push(crate::serverpack::PackRequest { id: e.id.to_string(), url: e.url.clone(), hash: e.hash.clone() });
+                    }
+                };
+                client.ecs.write().resource_mut::<Schedules>().add_systems(Update, sys);
+            }
             while let Some(ev) = rx.recv().await {
                 handle_event(&st, ev);
             }
@@ -275,6 +295,9 @@ fn handle_event(st: &Shared, ev: Event) {
                 if let Some((_, c)) = t.clock_updates.iter().min_by_key(|(k, _)| **k) {
                     s.day_time = Some((c.total_ticks, c.rate, std::time::Instant::now()));
                 }
+            }
+            ClientboundGamePacket::ResourcePackPop(p) => {
+                s.pack_pops.push(p.id.map(|u| u.to_string()));
             }
             ClientboundGamePacket::Respawn(_) | ClientboundGamePacket::Login(_) => {
                 crate::light::clear();

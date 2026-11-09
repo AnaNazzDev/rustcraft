@@ -72,8 +72,18 @@ pub struct Resources {
 impl Resources {
     /// `packs_dir` : dossier des resource packs (.zip). Ordre : nom inverse,
     /// le pack au nom le plus « grand » gagne ; client.jar en dernier recours.
-    pub fn open(client_jar: &Path, packs_dir: &Path) -> Result<Self> {
+    /// `server` : packs envoyés par le serveur, du moins au plus prioritaire ; ils passent devant tout.
+    pub fn open(client_jar: &Path, packs_dir: &Path, server: &[PathBuf]) -> Result<Self> {
         let mut packs = Vec::new();
+        for z in server.iter().rev() {
+            match Self::open_pack(z) {
+                Ok(p) => {
+                    log::info!("pack du serveur chargé : {}", p.name);
+                    packs.push(p)
+                }
+                Err(e) => log::warn!("pack du serveur ignoré {}: {e:#}", z.display()),
+            }
+        }
         if let Ok(rd) = std::fs::read_dir(packs_dir) {
             let mut zips: Vec<PathBuf> = rd
                 .flatten()

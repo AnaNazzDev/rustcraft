@@ -90,6 +90,14 @@ pub struct Game {
     ui_uploaded: bool,
     boot_ui: UiAtlas,
     boot_uploaded: bool,
+    // Resource packs du serveur
+    server_packs: Vec<(String, PathBuf)>,
+    pack_downloads: usize,
+    pack_done_tx: mpsc::Sender<(String, anyhow::Result<PathBuf>)>,
+    pack_done_rx: mpsc::Receiver<(String, anyhow::Result<PathBuf>)>,
+    pack_status: Arc<Mutex<Option<String>>>,
+    packs_dirty: bool,
+    reloading: bool,
     // Saisie
     focus: Option<Field>,
     shift: bool,
@@ -134,12 +142,13 @@ impl Game {
         let net = Net::new(data.clone());
         let loading = Arc::new(Mutex::new("Préparation…".to_string()));
         let (tx, loaded_rx) = mpsc::channel();
+        let (pack_done_tx, pack_done_rx) = mpsc::channel();
         {
             let data = data.clone();
             let loading = loading.clone();
             let handle = net.rt.handle().clone();
             std::thread::spawn(move || {
-                let r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load_assets(&data, &loading, &handle))) {
+                let r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load_assets(&data, &loading, &handle, &[]))) {
                     Ok(r) => r,
                     Err(p) => {
                         let m = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
@@ -194,6 +203,13 @@ impl Game {
             ui_uploaded: false,
             boot_ui: UiAtlas::basic(),
             boot_uploaded: false,
+            server_packs: Vec::new(),
+            pack_downloads: 0,
+            pack_done_tx,
+            pack_done_rx,
+            pack_status: Arc::new(Mutex::new(None)),
+            packs_dirty: false,
+            reloading: false,
             focus: None,
             shift: false,
             chat_text: String::new(),
@@ -378,20 +394,96 @@ impl Game {
         (min, max)
     }
 
-    fn update_world(&mut self, r: &mut Renderer) {
-        // Ressources chargées ?
-        if self.loaded.is_none() {
-            if let Ok(res) = self.loaded_rx.try_recv() {
-                if let Ok(l) = res {
-                    r.set_atlas(&l.reg.atlas.image);
-                    *self.reg_slot.lock() = Some(l.reg.clone());
-                    self.loaded = Some(l);
-                    if self.screen == Screen::Loading {
-                        self.screen = Screen::Menu;
-                    }
+    /// Packs du serveur : téléchargements, retraits, puis rechargement des ressources.
+    fn update_server_packs(&mut self) {
+        let (reqs, pops, connected) = {
+            let mut s = self.net.state.lock();
+            (std::mem::take(&mut s.pack_requests), std::mem::take(&mut s.pack_pops), s.client.is_some())
+        };
+        for req in reqs {
+            self.server_packs.retain(|(id, _)| *id != req.id);
+            self.pack_downloads += 1;
+            let (tx, data, status) = (self.pack_done_tx.clone(), self.data.clone(), self.pack_status.clone());
+            self.net.rt.spawn(async move {
+                let r = crate::serverpack::fetch(&data, &req, |m| *status.lock() = Some(m)).await;
+                let _ = tx.send((req.id, r));
+            });
+        }
+        for pop in pops {
+            let before = self.server_packs.len();
+            match pop {
+                Some(id) => self.server_packs.retain(|(i, _)| *i != id),
+                None => self.server_packs.clear(),
+            }
+            self.packs_dirty |= self.server_packs.len() != before;
+        }
+        // Déconnecté : on revient aux ressources du joueur.
+        if !connected && !self.server_packs.is_empty() && self.pack_downloads == 0 {
+            self.server_packs.clear();
+            self.packs_dirty = true;
+        }
+        while let Ok((id, res)) = self.pack_done_rx.try_recv() {
+            self.pack_downloads = self.pack_downloads.saturating_sub(1);
+            match res {
+                Ok(path) => {
+                    self.server_packs.push((id, path));
+                    self.packs_dirty = true;
+                }
+                Err(e) => {
+                    log::warn!("pack du serveur : {e:#}");
+                    *self.pack_status.lock() = None;
+                    self.net.state.lock().chat.push_back(format!("Échec du pack du serveur : {e:#}"));
                 }
             }
         }
+        if self.packs_dirty && self.pack_downloads == 0 && !self.reloading && self.loaded.is_some() {
+            self.packs_dirty = false;
+            self.reloading = true;
+            let paths: Vec<PathBuf> = self.server_packs.iter().map(|(_, p)| p.clone()).collect();
+            *self.pack_status.lock() = Some(if paths.is_empty() { "Retour aux ressources du jeu…".into() } else { "Application du pack du serveur…".into() });
+            let (data, handle, status) = (self.data.clone(), self.net.rt.handle().clone(), self.pack_status.clone());
+            let (tx, rx) = mpsc::channel();
+            self.loaded_rx = rx;
+            std::thread::spawn(move || {
+                let st = Mutex::new(String::new());
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load_assets(&data, &st, &handle, &paths)))
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("plantage pendant le chargement")));
+                if r.is_err() {
+                    *status.lock() = None;
+                }
+                let _ = tx.send(r);
+            });
+        }
+    }
+
+    fn update_world(&mut self, r: &mut Renderer) {
+        // Ressources chargées ?
+        if let Ok(res) = self.loaded_rx.try_recv() {
+            let reload = self.loaded.is_some();
+            self.reloading = false;
+            match res {
+                Ok(l) => {
+                    r.set_atlas(&l.reg.atlas.image);
+                    *self.reg_slot.lock() = Some(l.reg.clone());
+                    self.loaded = Some(l);
+                    self.ui_uploaded = false;
+                    if self.screen == Screen::Loading {
+                        self.screen = Screen::Menu;
+                    }
+                    if reload {
+                        // Nouvelles textures : tout le terrain est à remailler.
+                        self.anchor = None;
+                        *self.pack_status.lock() = None;
+                    }
+                }
+                Err(e) if reload => {
+                    *self.pack_status.lock() = None;
+                    self.net.state.lock().chat.push_back(format!("Pack du serveur inutilisable : {e:#}"));
+                }
+                Err(_) => {}
+            }
+        }
+        self.update_server_packs();
         if let Some(l) = &self.loaded {
             if !self.ui_uploaded {
                 r.set_ui_atlas(&l.ui.image);
@@ -1236,6 +1328,9 @@ impl Game {
             ui.button("disconnect", "Annuler", Rect::new(w / 2.0 - 50.0 * s, h / 2.0 + 10.0 * s, 100.0 * s, 20.0 * s), false);
             return;
         }
+        if let Some(m) = self.pack_status.lock().clone() {
+            ui.text_centered(&m, w / 2.0, 6.0 * s, 8.0 * s, 0xFFFF80FF);
+        }
         // Viseur
         let c = 15.0 * s;
         if !ui.sprite("hud/crosshair", Rect::new(w / 2.0 - c / 2.0, h / 2.0 - c / 2.0, c, c), 0xFFFFFFFF) {
@@ -1308,10 +1403,10 @@ impl Game {
     }
 }
 
-fn load_assets(data: &PathBuf, status: &Mutex<String>, rt: &tokio::runtime::Handle) -> anyhow::Result<Loaded> {
+fn load_assets(data: &PathBuf, status: &Mutex<String>, rt: &tokio::runtime::Handle, server_packs: &[PathBuf]) -> anyhow::Result<Loaded> {
     let jar = rt.block_on(assets::ensure_client_jar(data, |m| *status.lock() = m))?;
     *status.lock() = "Lecture des ressources…".into();
-    let res = Resources::open(&jar, &data.join("resourcepacks"))?;
+    let res = Resources::open(&jar, &data.join("resourcepacks"), server_packs)?;
     *status.lock() = "Traductions…".into();
     if let Err(e) = rt.block_on(crate::lang::ensure(data)) {
         log::warn!("langue {} indisponible : {e}", crate::lang::LANG);
