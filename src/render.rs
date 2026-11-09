@@ -199,7 +199,7 @@ impl Renderer {
             bind_group_layouts: &[&uniform_layout, &tex_layout],
             push_constant_ranges: &[],
         });
-        let world_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Unorm8x4];
+        let world_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Unorm8x4, 3 => Unorm8x4];
         let ui_attrs = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Unorm8x4];
         let depth_fmt = wgpu::TextureFormat::Depth32Float;
 
@@ -381,7 +381,7 @@ impl Renderer {
     }
 
     /// Dessine une image. `anchor` : origine des coordonnées des sommets du monde.
-    pub fn render(&mut self, cam: &Camera, anchor: Vec3, sky: [f32; 3], ui: (&[UiVertex], &[u32])) -> Option<image::RgbaImage> {
+    pub fn render(&mut self, cam: &Camera, anchor: Vec3, sky: [f32; 4], ui: (&[UiVertex], &[u32])) -> Option<image::RgbaImage> {
         let aspect = self.size.0 as f32 / self.size.1 as f32;
         let mut rel = Camera { eye: cam.eye - anchor, yaw: cam.yaw, pitch: cam.pitch, fov_deg: cam.fov_deg, far: cam.far };
         rel.far = cam.far;
@@ -394,7 +394,7 @@ impl Renderer {
                 vp: vp.to_cols_array_2d(),
                 eye: rel.eye.extend(1.0).to_array(),
                 fog_color: [sky[0], sky[1], sky[2], 1.0],
-                fog: [fog_end - (fog_end / 10.0).clamp(4.0, 64.0), fog_end, 0.0, 0.0],
+                fog: [fog_end - (fog_end / 10.0).clamp(4.0, 64.0), fog_end, sky[3], 0.0],
             }),
         );
         self.queue.write_buffer(&self.screen_buf, 0, bytemuck::cast_slice(&[self.size.0 as f32, self.size.1 as f32, 0.0, 0.0]));

@@ -223,6 +223,25 @@ impl Game {
     // Monde et maillage
     // ------------------------------------------------------------------
 
+    /// Ciel et lumière du jour d'après l'heure du serveur (formules du jeu) : [r, g, b, lumière du ciel].
+    fn sky_now(&self) -> [f32; 4] {
+        let base = [0.47f32, 0.65, 1.0];
+        let Some((ticks, rate, at)) = self.net.state.lock().day_time else {
+            return [base[0], base[1], base[2], 1.0];
+        };
+        let t = ticks as f64 + at.elapsed().as_secs_f64() * 20.0 * rate as f64;
+        let d = (t / 24000.0 - 0.25).rem_euclid(1.0);
+        let e = 0.5 - (d * std::f64::consts::PI).cos() / 2.0;
+        let angle = ((d * 2.0 + e) / 3.0) as f32;
+        let c = (angle * std::f32::consts::TAU).cos();
+        // Assombrissement du ciel (getSkyDarken) et couleur du ciel (getSkyColor).
+        let dark = (c * 2.0 + 0.2).clamp(0.0, 1.0);
+        let sky_light = dark * 0.8 + 0.2;
+        let h = (c * 2.0 + 0.5).clamp(0.0, 1.0);
+        let k = h * 0.94 + 0.06;
+        [base[0] * k, base[1] * k, base[2] * k, sky_light * 0.95 + 0.05]
+    }
+
     fn world_bounds(world: &azalea::world::World) -> (i32, i32) {
         let min = world.chunks.min_y().div_euclid(16);
         let max = (world.chunks.min_y() + world.chunks.height() as i32).div_euclid(16);
@@ -251,13 +270,14 @@ impl Game {
         }
 
         let client = self.client();
-        let (reset, loaded, unloaded, dirty) = {
+        let (reset, loaded, unloaded, dirty, light_dirty) = {
             let mut s = self.net.state.lock();
             (
                 std::mem::take(&mut s.world_reset),
                 std::mem::take(&mut s.chunks_loaded),
                 std::mem::take(&mut s.chunks_unloaded),
                 std::mem::take(&mut s.dirty_blocks),
+                std::mem::take(&mut s.light_dirty),
             )
         };
         if reset {
@@ -313,6 +333,19 @@ impl Game {
         for d in dirty {
             self.pending.insert(d);
         }
+        // Lumière modifiée : la section et ses voisines (sommets de bordure lissés).
+        for [cx, si, cz] in light_dirty {
+            let sy = ymin + si - 1;
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        if (ymin..ymax).contains(&(sy + dy)) {
+                            self.pending.insert([cx + dx, sy + dy, cz + dz]);
+                        }
+                    }
+                }
+            }
+        }
 
         // Résultats prêts.
         let mut uploads = 0;
@@ -333,6 +366,8 @@ impl Game {
             let rd = self.cfg.render_distance + 1;
             let mut keys: Vec<[i32; 3]> = self.pending.iter().copied().collect();
             keys.retain(|k| (k[0] - pc[0]).abs() <= rd && (k[2] - pc[2]).abs() <= rd);
+            // On attend la lumière du chunk avant de le mailler (elle arrive avec lui).
+            keys.retain(|k| crate::light::has(k[0], k[2]));
             keys.sort_by_key(|k| (k[0] - pc[0]).pow(2) + (k[2] - pc[2]).pow(2) + (k[1] - pc[1]).pow(2));
             for k in keys.into_iter().take(max_in_flight - self.in_flight.len()) {
                 if self.in_flight.contains(&k) {
@@ -689,14 +724,14 @@ impl Game {
         let t = (self.pos_time.elapsed().as_secs_f32() / 0.05).min(1.0);
         let eye = self.pos_prev.lerp(self.pos_cur, t);
         let cam = Camera { eye, yaw: self.yaw, pitch: self.pitch, fov_deg: 70.0, far: (self.cfg.render_distance as f32 + 1.0) * 16.0 };
-        let sky = [0.47, 0.65, 1.0];
+        let sky = self.sky_now();
 
         let (w, h) = (r.size.0 as f32, r.size.1 as f32);
         let Some(loaded) = &self.loaded else {
             // Pas encore d'atlas d'interface : écran uni.
             let msg = self.loading.lock().clone();
             log::info!("{msg}");
-            return r.render(&cam, Vec3::ZERO, [0.1, 0.1, 0.12], (&[], &[]));
+            return r.render(&cam, Vec3::ZERO, [0.1, 0.1, 0.12, 1.0], (&[], &[]));
         };
         let mut ui = Ui::new(&loaded.ui, w, h);
         let in_world = matches!(self.screen, Screen::Game | Screen::Chat | Screen::Pause) && self.anchor.is_some();

@@ -64,19 +64,22 @@ impl UiAtlas {
         }
 
         pieces.extend(icons);
-        // Rangement simple en étagères.
-        let width = 1024u32;
+        // Rangement en étagères, des plus hautes aux plus basses (atlas compact, ≤ 2048).
+        let width = 2048u32;
+        let mut order: Vec<usize> = (0..pieces.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(pieces[i].1.height()));
         let mut x = 0u32;
         let mut y = 0u32;
         let mut shelf = 0u32;
-        let mut places = Vec::new();
-        for (_, img) in &pieces {
+        let mut places = vec![(0u32, 0u32); pieces.len()];
+        for &i in &order {
+            let img = &pieces[i].1;
             if x + img.width() > width {
                 x = 0;
                 y += shelf + 1;
                 shelf = 0;
             }
-            places.push((x, y));
+            places[i] = (x, y);
             x += img.width() + 1;
             shelf = shelf.max(img.height());
         }

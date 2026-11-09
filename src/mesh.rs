@@ -15,6 +15,8 @@ pub struct Vertex {
     pub pos: [f32; 3],
     pub uv: [f32; 2],
     pub color: [u8; 4],
+    /// x = lumière du ciel, y = lumière des blocs (0..15 × 17).
+    pub light: [u8; 4],
 }
 
 #[derive(Default)]
@@ -135,6 +137,8 @@ pub struct Neighborhood {
     states: Vec<u16>,
     /// Teintes de biome lissées (fondu 5x5 comme le jeu), par colonne de la section.
     tints: Vec<BiomeTint>,
+    /// Lumière par bloc (ciel << 4 | bloc), même grille que `states`.
+    light: Vec<u8>,
 }
 
 const P: i32 = 18;
@@ -181,6 +185,31 @@ impl Neighborhood {
                 }
             }
         }
+        // Lumière (ciel, bloc) envoyée par le serveur.
+        let mut light = vec![0xF0u8; (P * P * P) as usize];
+        {
+            let st = crate::light::store().read();
+            let cols: Vec<Vec<Option<&crate::light::ChunkLight>>> = (0..3)
+                .map(|dx| (0..3).map(|dz| st.get(&[cx + dx - 1, cz + dz - 1])).collect())
+                .collect();
+            for y in -1..17 {
+                let wy = base_y + y;
+                let si = (wy - min_y).div_euclid(16) + 1;
+                if si < 0 {
+                    continue;
+                }
+                let ly = wy.rem_euclid(16);
+                for z in -1..17 {
+                    for x in -1..17 {
+                        let (dx, lx) = (((x + 16) / 16) as usize, (x + 16) % 16);
+                        let (dz, lz) = (((z + 16) / 16) as usize, (z + 16) % 16);
+                        let Some(cl) = cols[dx][dz] else { continue };
+                        let (sk, bl) = cl.get(si as usize, lx, ly, lz);
+                        light[Self::idx(x, y, z)] = (sk << 4) | bl;
+                    }
+                }
+            }
+        }
         // Teintes : biome de chaque colonne sur 20x20 (bordure de 2), au milieu de la section, puis moyenne 5x5.
         let table = reg.biome_table(world);
         let mid_y = (base_y + 8).clamp(min_y, min_y + height - 1);
@@ -216,12 +245,17 @@ impl Neighborhood {
                 tints[(z * 16 + x) as usize] = BiomeTint { grass: f(acc[0]), foliage: f(acc[1]), water: f(acc[2]) };
             }
         }
-        Some(Neighborhood { states, tints })
+        Some(Neighborhood { states, tints, light })
     }
 
     #[inline]
     fn idx(x: i32, y: i32, z: i32) -> usize {
         ((y + 1) * P * P + (z + 1) * P + (x + 1)) as usize
+    }
+
+    #[inline]
+    fn light_at(&self, p: IVec3) -> u8 {
+        self.light[Self::idx(p.x, p.y, p.z)]
     }
 
     #[inline]
@@ -259,8 +293,10 @@ pub fn mesh_section(reg: &BlockRegistry, nb: &Neighborhood, origin: Vec3) -> Mes
                     let (uv0, uvs) = reg.atlas.rect(q.tex);
                     let normal = IVec3::from(DIRS[q.normal]);
                     let mut colors = [[0u8; 4]; 4];
+                    let mut lights = [[0u8; 4]; 4];
                     for (i, corner) in q.pos.iter().enumerate() {
-                        let ao = if q.shade { vertex_ao(nb, &full, p, normal, *corner) } else { 1.0 };
+                        let (ao, l) = vertex_ao(nb, &full, p, normal, *corner, q.shade);
+                        lights[i] = l;
                         let k = shade * ao;
                         colors[i] = [
                             (tint[0] * k * 255.0) as u8,
@@ -270,7 +306,7 @@ pub fn mesh_section(reg: &BlockRegistry, nb: &Neighborhood, origin: Vec3) -> Mes
                         ];
                     }
                     let target = if b.translucent { &mut out.translucent } else { &mut out.solid };
-                    push_quad(target, bpos, &q.pos, &q.uv, uv0, uvs, &colors);
+                    push_quad(target, bpos, &q.pos, &q.uv, uv0, uvs, &colors, &lights);
                 }
                 if b.fluid != 0 {
                     mesh_fluid(reg, nb, p, bpos, b, &mut out);
@@ -281,13 +317,19 @@ pub fn mesh_section(reg: &BlockRegistry, nb: &Neighborhood, origin: Vec3) -> Mes
     out
 }
 
-fn vertex_ao(nb: &Neighborhood, full: &impl Fn(BlockState) -> bool, p: IVec3, n: IVec3, corner: Vec3) -> f32 {
+/// Occlusion ambiante et lumière lissée d'un sommet (comme l'éclairage doux du jeu).
+fn vertex_ao(nb: &Neighborhood, full: &impl Fn(BlockState) -> bool, p: IVec3, n: IVec3, corner: Vec3, shade: bool) -> (f32, [u8; 4]) {
+    let unpack = |l: u8| [((l >> 4) * 17), ((l & 15) * 17), 0, 0];
     // Seulement pour les sommets sur le bord du bloc, côté de la normale.
     let axis = if n.x != 0 { 0 } else if n.y != 0 { 1 } else { 2 };
     let plane = corner[axis];
     let on_face = if n[axis] > 0 { plane > 0.999 } else { plane < 0.001 };
     if !on_face {
-        return 1.0;
+        return (1.0, unpack(nb.light_at(p)));
+    }
+    let base = p + n;
+    if !shade {
+        return (1.0, unpack(nb.light_at(base)));
     }
     let (a1, a2) = match axis {
         0 => (1, 2),
@@ -300,12 +342,25 @@ fn vertex_ao(nb: &Neighborhood, full: &impl Fn(BlockState) -> bool, p: IVec3, n:
     t1[a1] = s1;
     let mut t2 = IVec3::ZERO;
     t2[a2] = s2;
-    let base = p + n;
-    let o1 = full(nb.at(base + t1)) as usize;
-    let o2 = full(nb.at(base + t2)) as usize;
-    let oc = full(nb.at(base + t1 + t2)) as usize;
-    let level = if o1 == 1 && o2 == 1 { 0 } else { 3 - (o1 + o2 + oc) };
-    AO[level]
+    let o1 = full(nb.at(base + t1));
+    let o2 = full(nb.at(base + t2));
+    let oc = full(nb.at(base + t1 + t2));
+    let level = if o1 && o2 { 0 } else { 3 - (o1 as usize + o2 as usize + oc as usize) };
+    // Lumière : moyenne des 4 blocs autour du sommet ; un bloc plein (lumière 0) prend la valeur du centre.
+    let c = nb.light_at(base);
+    let pick = |q: IVec3| {
+        let l = nb.light_at(q);
+        if l == 0 { c } else { l }
+    };
+    let l1 = pick(base + t1);
+    let l2 = pick(base + t2);
+    let lc = if o1 && o2 { l1 } else { pick(base + t1 + t2) };
+    let (mut sk, mut bl) = (0u32, 0u32);
+    for l in [c, l1, l2, lc] {
+        sk += (l >> 4) as u32;
+        bl += (l & 15) as u32;
+    }
+    (AO[level], [(sk * 17 / 4) as u8, (bl * 17 / 4) as u8, 0, 0])
 }
 
 fn push_quad(
@@ -316,6 +371,7 @@ fn push_quad(
     uv0: [f32; 2],
     uvs: [f32; 2],
     colors: &[[u8; 4]; 4],
+    lights: &[[u8; 4]; 4],
 ) {
     let base = target.0.len() as u32;
     // Léger retrait pour éviter de baver sur la tuile voisine de l'atlas.
@@ -327,6 +383,7 @@ fn push_quad(
             pos: (bpos + pos[i]).to_array(),
             uv: [uv0[0] + u * uvs[0], uv0[1] + v * uvs[1]],
             color: colors[i],
+            light: lights[i],
         });
     }
     target.1.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
@@ -365,7 +422,9 @@ fn mesh_fluid(reg: &BlockRegistry, nb: &Neighborhood, p: IVec3, bpos: Vec3, b: &
         }
         let k = SHADE[d];
         let c = [(tint[0] * k * 255.0) as u8, (tint[1] * k * 255.0) as u8, (tint[2] * k * 255.0) as u8, 255];
+        let l = nb.light_at(p).max(nb.light_at(p + IVec3::Y));
+        let lv = [(l >> 4) * 17, (l & 15) * 17, 0, 0];
         let uv = [Vec2::new(0., 0.), Vec2::new(0., 1.), Vec2::new(1., 1.), Vec2::new(1., 0.)];
-        push_quad(target, bpos, &pos, &uv, uv0, uvs, &[c; 4]);
+        push_quad(target, bpos, &pos, &uv, uv0, uvs, &[c; 4], &[lv; 4]);
     }
 }

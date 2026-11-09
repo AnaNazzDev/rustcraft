@@ -2,6 +2,7 @@ pub mod assets;
 pub mod atlas;
 pub mod game;
 pub mod items;
+pub mod light;
 pub mod mesh;
 pub mod models;
 pub mod net;

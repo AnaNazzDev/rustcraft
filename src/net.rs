@@ -25,6 +25,10 @@ pub struct NetState {
     /// Code de connexion Microsoft à afficher.
     pub ms_code: Option<(String, String)>,
     pub ms_logged: Option<String>,
+    /// Sections dont la lumière a changé : (chunk x, index de section brut, chunk z).
+    pub light_dirty: Vec<[i32; 3]>,
+    /// Heure du monde (ticks de l'horloge principale), son débit et l'instant de réception.
+    pub day_time: Option<(u64, f32, std::time::Instant)>,
 }
 
 pub type Shared = Arc<Mutex<NetState>>;
@@ -234,8 +238,31 @@ fn handle_event(st: &Shared, ev: Event) {
                     }
                 }
             }
-            ClientboundGamePacket::ForgetLevelChunk(f) => s.chunks_unloaded.push([f.pos.x, f.pos.z]),
-            ClientboundGamePacket::Respawn(_) | ClientboundGamePacket::Login(_) => s.world_reset = true,
+            ClientboundGamePacket::ForgetLevelChunk(f) => {
+                crate::light::remove(f.pos.x, f.pos.z);
+                s.chunks_unloaded.push([f.pos.x, f.pos.z]);
+            }
+            ClientboundGamePacket::LevelChunkWithLight(c) => {
+                crate::light::remove(c.x, c.z);
+                crate::light::apply(c.x, c.z, &c.light_data);
+            }
+            ClientboundGamePacket::LightUpdate(l) => {
+                for i in crate::light::apply(l.x, l.z, &l.light_data) {
+                    s.light_dirty.push([l.x, i as i32, l.z]);
+                }
+            }
+            ClientboundGamePacket::SetTime(t) => {
+                // L'horloge de l'Overworld a le plus petit identifiant ; sans horloge (Nether, End), pas de cycle.
+                s.day_time = t
+                    .clock_updates
+                    .iter()
+                    .min_by_key(|(k, _)| **k)
+                    .map(|(_, c)| (c.total_ticks, c.rate, std::time::Instant::now()));
+            }
+            ClientboundGamePacket::Respawn(_) | ClientboundGamePacket::Login(_) => {
+                crate::light::clear();
+                s.world_reset = true;
+            }
             _ => {}
         },
         _ => {}
