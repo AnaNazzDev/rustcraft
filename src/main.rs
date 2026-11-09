@@ -158,7 +158,7 @@ fn shot(data: PathBuf, out: &str) -> anyhow::Result<()> {
             std::thread::sleep(Duration::from_millis(250));
         }
         let img = g.frame(&mut r).ok_or_else(|| anyhow::anyhow!("pas d'image"))?;
-        img.save(p)?;
+        img.save(&p)?;
         g.press("inv_mode:3", true);
         g.toggle_inventory();
         for _ in 0..3 {
