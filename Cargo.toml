@@ -30,12 +30,19 @@ log = "0.4"
 pollster = "0.4"
 parking_lot = "0.12"
 anyhow = "1"
+font8x8 = { version = "0.3", default-features = false, features = ["unicode"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 env_logger = "0.11"
 
 [target.'cfg(target_os = "android")'.dependencies]
 android_logger = "0.15"
+
+# Android : la vérification TLS « plateforme » de reqwest exige une initialisation JNI
+# et des classes Java absentes de l'APK (NativeActivity) ; sans elles, tout
+# téléchargement HTTPS échoue. Copie locale qui utilise les racines Mozilla sur Android.
+[patch.crates-io]
+rustls-platform-verifier = { path = "vendor/rustls-platform-verifier" }
 
 [profile.dev]
 opt-level = 1

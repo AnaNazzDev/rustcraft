@@ -29,6 +29,52 @@ impl UiAtlas {
         self.sprites.get(name).copied()
     }
 
+    /// Petit atlas de secours (police 8×8 du domaine public), disponible avant le
+    /// téléchargement du jeu : sert à afficher l'avancement et les erreurs de chargement.
+    pub fn basic() -> UiAtlas {
+        use font8x8::UnicodeFonts;
+        let chars: Vec<(char, [u8; 8])> = (0x20u32..0x7F)
+            .chain(0xA0..0x100)
+            .filter_map(char::from_u32)
+            .filter_map(|c| font8x8::BASIC_FONTS.get(c).or_else(|| font8x8::LATIN_FONTS.get(c)).map(|g| (c, g)))
+            .collect();
+        let (fw, fh) = (256u32, 128u32);
+        let mut image = RgbaImage::new(fw, fh);
+        for y in 0..4 {
+            for x in 0..4 {
+                image.put_pixel(x, y, image::Rgba([255, 255, 255, 255]));
+            }
+        }
+        let mut glyphs = HashMap::new();
+        for (i, (c, g)) in chars.iter().enumerate() {
+            let (gx, gy) = (8 + (i as u32 % 31) * 8, (i as u32 / 31) * 8);
+            let mut wmax = 0;
+            for (row, bits) in g.iter().enumerate() {
+                for col in 0..8u32 {
+                    if bits >> col & 1 == 1 {
+                        image.put_pixel(gx + col, gy + row as u32, image::Rgba([255, 255, 255, 255]));
+                        wmax = wmax.max(col + 1);
+                    }
+                }
+            }
+            if wmax == 0 {
+                continue;
+            }
+            glyphs.insert(
+                *c,
+                Glyph {
+                    uv: [gx as f32 / fw as f32, gy as f32 / fh as f32, (gx + wmax) as f32 / fw as f32, (gy + 8) as f32 / fh as f32],
+                    w: wmax as f32,
+                    h: 8.0,
+                    y: 0.0,
+                    advance: wmax as f32 + 1.0,
+                },
+            );
+        }
+        let white = [0.5 / fw as f32, 0.5 / fh as f32, 2.0 / fw as f32, 2.0 / fh as f32];
+        UiAtlas { image, sprites: HashMap::new(), glyphs, white }
+    }
+
     pub fn build(res: &Resources, icons: Vec<(String, RgbaImage)>) -> UiAtlas {
         let mut pieces: Vec<(String, RgbaImage)> = Vec::new();
         let mut white = RgbaImage::new(4, 4);

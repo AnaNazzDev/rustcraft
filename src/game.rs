@@ -88,6 +88,8 @@ pub struct Game {
     loaded_rx: mpsc::Receiver<anyhow::Result<Loaded>>,
     pub loaded: Option<Loaded>,
     ui_uploaded: bool,
+    boot_ui: UiAtlas,
+    boot_uploaded: bool,
     // Saisie
     focus: Option<Field>,
     shift: bool,
@@ -137,8 +139,15 @@ impl Game {
             let loading = loading.clone();
             let handle = net.rt.handle().clone();
             std::thread::spawn(move || {
-                let r = load_assets(&data, &loading, &handle);
+                let r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load_assets(&data, &loading, &handle))) {
+                    Ok(r) => r,
+                    Err(p) => {
+                        let m = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+                        Err(anyhow::anyhow!("plantage : {m}"))
+                    }
+                };
                 if let Err(e) = &r {
+                    log::error!("chargement : {e:#}");
                     *loading.lock() = format!("Erreur : {e:#}");
                 }
                 let _ = tx.send(r);
@@ -183,6 +192,8 @@ impl Game {
             loaded_rx,
             loaded: None,
             ui_uploaded: false,
+            boot_ui: UiAtlas::basic(),
+            boot_uploaded: false,
             focus: None,
             shift: false,
             chat_text: String::new(),
@@ -898,10 +909,25 @@ impl Game {
         };
         let (w, h) = (r.size.0 as f32, r.size.1 as f32);
         let Some(loaded) = &self.loaded else {
-            // Pas encore d'atlas d'interface : écran uni.
+            // Pas encore les ressources du jeu : police de secours pour suivre le chargement.
+            if !self.boot_uploaded {
+                r.set_ui_atlas(&self.boot_ui.image);
+                self.boot_uploaded = true;
+            }
             let msg = self.loading.lock().clone();
-            log::info!("{msg}");
-            return r.render(&cam, Vec3::ZERO, [0.1, 0.1, 0.12, 1.0], &[], (&[], &[]), (&[], &[]));
+            let mut ui = Ui::new(&self.boot_ui, w, h);
+            let s = ui.scale;
+            ui.text_centered("Rustcraft", w / 2.0, h * 0.3, 16.0 * s, 0xFFFFFFFF);
+            let size = 8.0 * s;
+            let max_chars = ((w * 0.9) / (7.0 * s)).max(10.0) as usize;
+            let color = if msg.starts_with("Erreur") { 0xFF8080FF } else { 0xE0E0E0FF };
+            let mut y = h * 0.5;
+            for line in wrap(&msg, max_chars) {
+                ui.text_centered(&line, w / 2.0, y, size, color);
+                y += size * 1.4;
+            }
+            let (verts, idx) = (std::mem::take(&mut ui.verts), std::mem::take(&mut ui.idx));
+            return r.render(&cam, Vec3::ZERO, [0.1, 0.1, 0.12, 1.0], &[], (&[], &[]), (&verts, &idx));
         };
         let mut ui = Ui::new(&loaded.ui, w, h);
         let in_world = matches!(self.screen, Screen::Game | Screen::Chat | Screen::Pause | Screen::Inventory) && self.anchor.is_some();
@@ -1382,4 +1408,32 @@ struct EntTrack {
     at: Instant,
     limb: f32,
     amount: f32,
+}
+
+/// Coupe un texte en lignes d'au plus `n` caractères (aux espaces si possible).
+fn wrap(s: &str, n: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for para in s.lines() {
+        let mut line = String::new();
+        for word in para.split(' ') {
+            let mut word = word.to_string();
+            while word.chars().count() > n {
+                if !line.is_empty() {
+                    out.push(std::mem::take(&mut line));
+                }
+                let head: String = word.chars().take(n).collect();
+                word = word.chars().skip(n).collect();
+                out.push(head);
+            }
+            if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > n {
+                out.push(std::mem::take(&mut line));
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(&word);
+        }
+        out.push(line);
+    }
+    out
 }

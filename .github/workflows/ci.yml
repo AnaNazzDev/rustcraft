@@ -90,3 +90,48 @@ jobs:
         with:
           name: apk
           path: target/release/apk/*.apk
+
+  # Démarrage réel de l'APK dans un émulateur Android (x86_64) : capture + journal.
+  android-emu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust nightly + cible Android x86_64
+        run: rustup show && rustup target add x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-x86
+      - name: cargo-apk
+        run: cargo install cargo-apk --locked 2>&1 | tail -2
+      - name: APK x86_64
+        run: |
+          export ANDROID_HOME=$ANDROID_SDK_ROOT
+          export ANDROID_NDK_ROOT=$ANDROID_NDK_LATEST_HOME
+          set +e
+          cargo apk build --lib --target x86_64-linux-android > build.log 2>&1
+          code=$?
+          grep -E "^error|error:" -A8 build.log | head -100
+          tail -3 build.log
+          [ $code -eq 0 ] || exit $code
+          cp $(ls target/debug/apk/*.apk | head -1) emu.apk
+      - name: KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - name: Émulateur
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          script: bash ci/emu.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: emu
+          path: |
+            emu-*.png
+            emu-log.txt
