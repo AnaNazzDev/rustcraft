@@ -26,22 +26,51 @@ pub struct View {
     pub seed: f32,
     /// Joueur : skin à utiliser.
     pub skin: Option<crate::skins::Skin>,
+    /// Bébé (modèle et texture dédiés).
+    pub baby: bool,
+    /// Variante d'animal de ferme : texture (adulte ou bébé) et modèle (« cold », « warm » ou vide).
+    pub variant: Option<(String, String)>,
 }
 
-/// Textures d'entités chargées dans l'atlas d'interface (nom → chemin).
-pub const TEXTURES: [(&str, &str); 12] = [
-    ("entity/pig", "entity/pig/pig_temperate"),
-    ("entity/cow", "entity/cow/cow_temperate"),
-    ("entity/sheep", "entity/sheep/sheep"),
-    ("entity/sheep_wool", "entity/sheep/sheep_wool"),
-    ("entity/chicken", "entity/chicken/chicken_temperate"),
-    ("entity/player", "entity/player/wide/steve"),
-    ("entity/zombie", "entity/zombie/zombie"),
-    ("entity/husk", "entity/zombie/husk"),
-    ("entity/drowned", "entity/zombie/drowned"),
-    ("entity/skeleton", "entity/skeleton/skeleton"),
-    ("entity/stray", "entity/skeleton/stray"),
-    ("entity/creeper", "entity/creeper/creeper"),
+/// Textures d'entités chargées dans l'atlas d'interface (nom = chemin sous textures/).
+pub const TEXTURES: [&str; 37] = [
+    "entity/pig/pig_temperate",
+    "entity/pig/pig_temperate_baby",
+    "entity/pig/pig_cold",
+    "entity/pig/pig_cold_baby",
+    "entity/pig/pig_warm",
+    "entity/pig/pig_warm_baby",
+    "entity/cow/cow_temperate",
+    "entity/cow/cow_temperate_baby",
+    "entity/cow/cow_cold",
+    "entity/cow/cow_cold_baby",
+    "entity/cow/cow_warm",
+    "entity/cow/cow_warm_baby",
+    "entity/chicken/chicken_temperate",
+    "entity/chicken/chicken_temperate_baby",
+    "entity/chicken/chicken_cold",
+    "entity/chicken/chicken_cold_baby",
+    "entity/chicken/chicken_warm",
+    "entity/chicken/chicken_warm_baby",
+    "entity/sheep/sheep",
+    "entity/sheep/sheep_baby",
+    "entity/sheep/sheep_wool",
+    "entity/player/wide/steve",
+    "entity/zombie/zombie",
+    "entity/zombie/zombie_baby",
+    "entity/zombie/husk",
+    "entity/zombie/husk_baby",
+    "entity/zombie/drowned",
+    "entity/zombie/drowned_baby",
+    "entity/skeleton/skeleton",
+    "entity/skeleton/stray",
+    "entity/creeper/creeper",
+    "entity/spider/spider",
+    "entity/spider/cave_spider",
+    "entity/spider/spider_eyes",
+    "entity/enderman/enderman",
+    "entity/enderman/enderman_eyes",
+    "entity/sheep/sheep_wool_undercoat",
 ];
 
 /// Une boîte en pixels (1/16 de bloc), pieds à y = 0, face avant vers +Z.
@@ -54,9 +83,14 @@ struct Cube {
 }
 
 /// Une partie articulée : rotation autour de X (puis Y) au pivot.
+#[derive(Default)]
 struct Part {
     pivot: [f32; 3],
     rot_x: f32,
+    /// Rotations Y et Z (déjà dans notre repère), appliquées avant X comme le jeu (ZYX).
+    rot_yz: [f32; 2],
+    /// Partie parente (pivot, rotation X) : cornes attachées à la tête, etc.
+    parent: Option<([f32; 3], f32)>,
     cubes: Vec<Cube>,
 }
 
@@ -110,14 +144,14 @@ fn humanoid(v: &View, thin: bool, wide_tex: bool, arms_forward: bool) -> Vec<Par
     };
     let (arm_x, leg_x) = if thin { (5.0 + 1.0, 2.0 + 1.0) } else { (4.0 + 4.0, 4.0) };
     vec![
-        Part { pivot: [0.0, 24.0, 0.0], rot_x: v.pitch.to_radians(), cubes: head },
-        Part { pivot: [0.0, 24.0, 0.0], rot_x: 0.0, cubes: vec![cube([-4.0, 12.0, -2.0], [8.0, 12.0, 4.0], [16.0, 16.0])] },
+        Part { pivot: [0.0, 24.0, 0.0], rot_x: v.pitch.to_radians(), cubes: head, ..Default::default() },
+        Part { pivot: [0.0, 24.0, 0.0], rot_x: 0.0, cubes: vec![cube([-4.0, 12.0, -2.0], [8.0, 12.0, 4.0], [16.0, 16.0])], ..Default::default() },
         // Bras droit (côté -X), bras gauche (+X).
-        Part { pivot: [-5.0, 22.0, 0.0], rot_x: arm_base + arm_swing, cubes: vec![limb(-arm_x, 12.0, 12.0, [40.0, 16.0], None)] },
-        Part { pivot: [5.0, 22.0, 0.0], rot_x: arm_base - arm_swing, cubes: vec![limb(arm_x - lw, 12.0, 12.0, [40.0, 16.0], Some([32.0, 48.0]))] },
+        Part { pivot: [-5.0, 22.0, 0.0], rot_x: arm_base + arm_swing, cubes: vec![limb(-arm_x, 12.0, 12.0, [40.0, 16.0], None)], ..Default::default() },
+        Part { pivot: [5.0, 22.0, 0.0], rot_x: arm_base - arm_swing, cubes: vec![limb(arm_x - lw, 12.0, 12.0, [40.0, 16.0], Some([32.0, 48.0]))], ..Default::default() },
         // Jambes.
-        Part { pivot: [-2.0, 12.0, 0.0], rot_x: -swing, cubes: vec![limb(-leg_x, 0.0, 12.0, [0.0, 16.0], None)] },
-        Part { pivot: [2.0, 12.0, 0.0], rot_x: swing, cubes: vec![limb(leg_x - lw, 0.0, 12.0, [0.0, 16.0], Some([16.0, 48.0]))] },
+        Part { pivot: [-2.0, 12.0, 0.0], rot_x: -swing, cubes: vec![limb(-leg_x, 0.0, 12.0, [0.0, 16.0], None)], ..Default::default() },
+        Part { pivot: [2.0, 12.0, 0.0], rot_x: swing, cubes: vec![limb(leg_x - lw, 0.0, 12.0, [0.0, 16.0], Some([16.0, 48.0]))], ..Default::default() },
     ]
 }
 
@@ -131,22 +165,22 @@ fn player(v: &View, slim: bool) -> Vec<Part> {
         vec![cube(from, size, uv), Cube { inflate, ..cube(from, size, outer) }]
     };
     vec![
-        Part { pivot: [0.0, 24.0, 0.0], rot_x: v.pitch.to_radians(), cubes: layer([-4.0, 24.0, -4.0], [8.0, 8.0, 8.0], [0.0, 0.0], [32.0, 0.0], 0.5) },
-        Part { pivot: [0.0, 24.0, 0.0], rot_x: 0.0, cubes: layer([-4.0, 12.0, -2.0], [8.0, 12.0, 4.0], [16.0, 16.0], [16.0, 32.0], 0.25) },
+        Part { pivot: [0.0, 24.0, 0.0], rot_x: v.pitch.to_radians(), cubes: layer([-4.0, 24.0, -4.0], [8.0, 8.0, 8.0], [0.0, 0.0], [32.0, 0.0], 0.5), ..Default::default() },
+        Part { pivot: [0.0, 24.0, 0.0], rot_x: 0.0, cubes: layer([-4.0, 12.0, -2.0], [8.0, 12.0, 4.0], [16.0, 16.0], [16.0, 32.0], 0.25), ..Default::default() },
         // Bras droit (côté -X), bras gauche (+X).
-        Part { pivot: [-5.0, 22.0, 0.0], rot_x: arm_swing, cubes: layer([-4.0 - aw, 12.0, -2.0], [aw, 12.0, 4.0], [40.0, 16.0], [40.0, 32.0], 0.25) },
-        Part { pivot: [5.0, 22.0, 0.0], rot_x: -arm_swing, cubes: layer([4.0, 12.0, -2.0], [aw, 12.0, 4.0], [32.0, 48.0], [48.0, 48.0], 0.25) },
-        Part { pivot: [-2.0, 12.0, 0.0], rot_x: -swing, cubes: layer([-4.0, 0.0, -2.0], [4.0, 12.0, 4.0], [0.0, 16.0], [0.0, 32.0], 0.25) },
-        Part { pivot: [2.0, 12.0, 0.0], rot_x: swing, cubes: layer([0.0, 0.0, -2.0], [4.0, 12.0, 4.0], [16.0, 48.0], [0.0, 48.0], 0.25) },
+        Part { pivot: [-5.0, 22.0, 0.0], rot_x: arm_swing, cubes: layer([-4.0 - aw, 12.0, -2.0], [aw, 12.0, 4.0], [40.0, 16.0], [40.0, 32.0], 0.25), ..Default::default() },
+        Part { pivot: [5.0, 22.0, 0.0], rot_x: -arm_swing, cubes: layer([4.0, 12.0, -2.0], [aw, 12.0, 4.0], [32.0, 48.0], [48.0, 48.0], 0.25), ..Default::default() },
+        Part { pivot: [-2.0, 12.0, 0.0], rot_x: -swing, cubes: layer([-4.0, 0.0, -2.0], [4.0, 12.0, 4.0], [0.0, 16.0], [0.0, 32.0], 0.25), ..Default::default() },
+        Part { pivot: [2.0, 12.0, 0.0], rot_x: swing, cubes: layer([0.0, 0.0, -2.0], [4.0, 12.0, 4.0], [16.0, 48.0], [0.0, 48.0], 0.25), ..Default::default() },
     ]
 }
 
 fn creeper(v: &View) -> Vec<Part> {
     let s = (v.limb * 0.6662).cos() * 1.4 * v.limb_amount;
-    let leg = |x: f32, z: f32, a: f32| Part { pivot: [x + 2.0, 6.0, z + 2.0], rot_x: a, cubes: vec![cube([x, 0.0, z], [4.0, 6.0, 4.0], [0.0, 16.0])] };
+    let leg = |x: f32, z: f32, a: f32| Part { pivot: [x + 2.0, 6.0, z + 2.0], rot_x: a, cubes: vec![cube([x, 0.0, z], [4.0, 6.0, 4.0], [0.0, 16.0])], ..Default::default() };
     vec![
-        Part { pivot: [0.0, 18.0, 0.0], rot_x: v.pitch.to_radians(), cubes: vec![cube([-4.0, 18.0, -4.0], [8.0, 8.0, 8.0], [0.0, 0.0])] },
-        Part { pivot: [0.0, 18.0, 0.0], rot_x: 0.0, cubes: vec![cube([-4.0, 6.0, -2.0], [8.0, 12.0, 4.0], [16.0, 16.0])] },
+        Part { pivot: [0.0, 18.0, 0.0], rot_x: v.pitch.to_radians(), cubes: vec![cube([-4.0, 18.0, -4.0], [8.0, 8.0, 8.0], [0.0, 0.0])], ..Default::default() },
+        Part { pivot: [0.0, 18.0, 0.0], rot_x: 0.0, cubes: vec![cube([-4.0, 6.0, -2.0], [8.0, 12.0, 4.0], [16.0, 16.0])], ..Default::default() },
         leg(-4.0, 2.0, s),
         leg(0.0, 2.0, -s),
         leg(-4.0, -6.0, -s),
@@ -180,7 +214,7 @@ fn vpart(pivot: [f32; 3], rot_x: f32, boxes: Vec<VBox>) -> Part {
             inflate: b.inflate,
         })
         .collect();
-    Part { pivot: [px, 24.0 - py, -pz], rot_x, cubes }
+    Part { pivot: [px, 24.0 - py, -pz], rot_x, cubes, ..Default::default() }
 }
 
 const BODY_ROT: f32 = std::f32::consts::FRAC_PI_2;
@@ -261,6 +295,160 @@ fn chicken(v: &View) -> Vec<Part> {
     ]
 }
 
+/// Quatre pattes de bébé (pivots vanilla, boîtes centrées) : (pivot, uv) avant droite, avant gauche, arrière droite, arrière gauche.
+fn baby_legs(v: &View, size: [f32; 3], legs: [([f32; 3], [f32; 2]); 4]) -> Vec<Part> {
+    let s = (v.limb * 0.6662).cos() * 1.4 * v.limb_amount;
+    let sw = [-s, s, s, -s];
+    legs.iter()
+        .zip(sw)
+        .map(|((p, uv), a)| vpart(*p, a, vec![vb([-size[0] / 2.0, 0.0, -size[2] / 2.0], size, *uv)]))
+        .collect()
+}
+
+fn baby_pig(v: &View) -> Vec<Part> {
+    let mut p = vec![
+        vpart([0.0, 19.0, 0.5], 0.0, vec![vb([-3.5, -3.0, -4.5], [7.0, 6.0, 9.0], [0.0, 0.0])]),
+        vpart([0.0, 19.0, -2.0], v.pitch.to_radians(), vec![VBox { inflate: 0.025, ..vb([-3.5, -5.0, -5.0], [7.0, 6.0, 6.0], [0.0, 15.0]) }, VBox { inflate: 0.015, ..vb([-1.5, -1.975, -6.0], [3.0, 2.0, 1.0], [6.0, 27.0]) }]),
+    ];
+    p.extend(baby_legs(v, [2.0, 2.0, 2.0], [([-2.5, 22.0, -3.0], [23.0, 0.0]), ([2.5, 22.0, -3.0], [0.0, 0.0]), ([-2.5, 22.0, 4.0], [23.0, 4.0]), ([2.5, 22.0, 4.0], [0.0, 4.0])]));
+    p
+}
+
+/// Cochon froid : corps doublé d'une couche de poils (ColdPigModel).
+fn cold_pig(v: &View) -> Vec<Part> {
+    let mut p = pig(v);
+    p[1] = vpart([0.0, 11.0, 2.0], BODY_ROT, vec![vb([-5.0, -10.0, -7.0], [10.0, 16.0, 8.0], [28.0, 8.0]), VBox { inflate: 0.5, ..vb([-5.0, -10.0, -7.0], [10.0, 16.0, 8.0], [28.0, 32.0]) }]);
+    p
+}
+
+fn baby_cow(v: &View) -> Vec<Part> {
+    let mut p = vec![
+        vpart(
+            [0.0, 13.569, -5.1667],
+            v.pitch.to_radians(),
+            vec![
+                vb([-3.0, -4.569, -4.8333], [6.0, 6.0, 5.0], [0.0, 18.0]),
+                vb([3.0, -5.569, -3.8333], [1.0, 2.0, 1.0], [8.0, 29.0]),
+                VBox { mirror: true, ..vb([-4.0, -5.569, -3.8333], [1.0, 2.0, 1.0], [4.0, 29.0]) },
+                vb([-2.0, -1.569, -5.8333], [4.0, 3.0, 1.0], [12.0, 29.0]),
+            ],
+        ),
+        vpart([3.0, 19.0, -5.0], 0.0, vec![vb([-7.0, -7.0, -1.0], [8.0, 6.0, 12.0], [0.0, 0.0])]),
+    ];
+    p.extend(baby_legs(v, [3.0, 6.0, 3.0], [([-2.5, 18.0, -3.5], [22.0, 18.0]), ([2.5, 18.0, -3.5], [34.0, 18.0]), ([-2.5, 18.0, 3.5], [22.0, 27.0]), ([2.5, 18.0, 3.5], [34.0, 27.0])]));
+    p
+}
+
+/// Vache froide (poils et grandes cornes) ou chaude (cornes recourbées).
+fn cow_variant(v: &View, model: &str) -> Vec<Part> {
+    let mut p = cow(v);
+    let pitch = v.pitch.to_radians();
+    if model == "cold" {
+        p[0] = vpart([0.0, 4.0, -8.0], pitch, vec![vb([-4.0, -4.0, -6.0], [8.0, 8.0, 6.0], [0.0, 0.0]), vb([-3.0, 1.0, -7.0], [6.0, 3.0, 1.0], [9.0, 33.0])]);
+        p[1] = vpart(
+            [0.0, 5.0, 2.0],
+            BODY_ROT,
+            vec![VBox { inflate: 0.5, ..vb([-6.0, -10.0, -7.0], [12.0, 18.0, 10.0], [20.0, 32.0]) }, vb([-6.0, -10.0, -7.0], [12.0, 18.0, 10.0], [18.0, 4.0]), vb([-2.0, 2.0, -8.0], [4.0, 6.0, 1.0], [52.0, 0.0])],
+        );
+        p.push(vchild([0.0, 4.0, -8.0], pitch, [-4.5, -2.5, -3.5], [1.5708, 0.0, 0.0], vec![vb([-1.5, -4.5, -0.5], [2.0, 6.0, 2.0], [0.0, 40.0])]));
+        p.push(vchild([0.0, 4.0, -8.0], pitch, [5.5, -2.5, -5.0], [1.5708, 0.0, 0.0], vec![vb([-1.5, -3.0, -0.5], [2.0, 6.0, 2.0], [0.0, 32.0])]));
+    } else if model == "warm" {
+        p[0] = vpart(
+            [0.0, 4.0, -8.0],
+            pitch,
+            vec![
+                vb([-4.0, -4.0, -6.0], [8.0, 8.0, 6.0], [0.0, 0.0]),
+                vb([-3.0, 1.0, -7.0], [6.0, 3.0, 1.0], [1.0, 33.0]),
+                vb([-8.0, -3.0, -5.0], [4.0, 2.0, 2.0], [27.0, 0.0]),
+                vb([-8.0, -5.0, -5.0], [2.0, 2.0, 2.0], [39.0, 0.0]),
+                VBox { mirror: true, ..vb([4.0, -3.0, -5.0], [4.0, 2.0, 2.0], [27.0, 0.0]) },
+                VBox { mirror: true, ..vb([6.0, -5.0, -5.0], [2.0, 2.0, 2.0], [39.0, 0.0]) },
+            ],
+        );
+    }
+    p
+}
+
+fn baby_chicken(v: &View) -> Vec<Part> {
+    let s = (v.limb * 0.6662).cos() * 1.4 * v.limb_amount;
+    vec![
+        vpart([0.0, 20.25, -1.25], 0.0, vec![vb([-2.0, -2.25, -0.75], [4.0, 4.0, 4.0], [0.0, 0.0]), vb([-1.0, -0.25, -1.75], [2.0, 1.0, 1.0], [10.0, 8.0])]),
+        vpart([1.0, 22.0, 0.5], -s, vec![vb([-0.5, 0.0, 0.0], [1.0, 2.0, 0.0], [2.0, 2.0]), vb([-0.5, 2.0, -1.0], [1.0, 0.0, 1.0], [0.0, 1.0])]),
+        vpart([-1.0, 22.0, 0.5], s, vec![vb([-0.5, 0.0, 0.0], [1.0, 2.0, 0.0], [0.0, 2.0]), vb([-0.5, 2.0, -1.0], [1.0, 0.0, 1.0], [0.0, 0.0])]),
+        vpart([2.0, 20.0, 0.0], 0.0, vec![vb([0.0, 0.0, -1.0], [1.0, 0.0, 2.0], [6.0, 8.0])]),
+        vpart([-2.0, 20.0, 0.0], 0.0, vec![vb([-1.0, 0.0, -1.0], [1.0, 0.0, 2.0], [4.0, 8.0])]),
+    ]
+}
+
+/// Poulet froid : capuche de plumes et queue (ColdChickenModel).
+fn cold_chicken(v: &View) -> Vec<Part> {
+    let mut p = chicken(v);
+    p[0].cubes.extend(vpart([0.0, 15.0, -4.0], 0.0, vec![vb([-3.0, -7.0, -2.015], [6.0, 3.0, 4.0], [44.0, 0.0])]).cubes);
+    p[1].cubes.extend(vpart([0.0, 16.0, 0.0], 0.0, vec![vb([0.0, 3.0, -1.0], [0.0, 3.0, 5.0], [38.0, 9.0])]).cubes);
+    p
+}
+
+fn baby_sheep(v: &View) -> Vec<Part> {
+    let mut p = vec![
+        vpart([0.0, 17.0, 0.5], 0.0, vec![vb([-3.0, -2.0, -4.5], [6.0, 4.0, 9.0], [0.0, 10.0])]),
+        vpart([0.0, 15.5, -2.5], v.pitch.to_radians(), vec![vb([-2.5, -4.5, -3.5], [5.0, 5.0, 5.0], [0.0, 0.0])]),
+    ];
+    p.extend(baby_legs(v, [2.0, 5.0, 2.0], [([-2.0, 19.0, -2.0], [8.0, 23.0]), ([2.0, 19.0, -2.0], [24.0, 5.0]), ([-2.0, 19.0, 3.0], [0.0, 23.0]), ([2.0, 19.0, 3.0], [24.0, 12.0])]));
+    p
+}
+
+fn baby_zombie(v: &View) -> Vec<Part> {
+    let s = (v.limb * 0.6662).cos() * 1.4 * v.limb_amount;
+    let arm = -std::f32::consts::FRAC_PI_2;
+    vec![
+        vpart([0.0, 17.5, 0.0], 0.0, vec![vb([-2.0, -2.5, -1.0], [4.0, 5.0, 2.0], [16.0, 16.0])]),
+        vpart([0.0, 15.25, 0.0], v.pitch.to_radians(), vec![vb([-3.0, -6.25, -3.0], [6.0, 6.0, 6.0], [3.0, 3.0]), VBox { inflate: 0.25, ..vb([-3.0, -6.15, -3.0], [6.0, 6.0, 6.0], [35.0, 3.0]) }]),
+        vpart([-3.0, 15.5, 0.0], arm + s * 0.5, vec![vb([-1.0, -0.5, -1.0], [2.0, 5.0, 2.0], [36.0, 16.0])]),
+        vpart([3.0, 15.5, 0.0], arm - s * 0.5, vec![vb([-1.0, -0.5, -1.0], [2.0, 5.0, 2.0], [28.0, 16.0])]),
+        vpart([-1.0, 20.0, 0.0], s, vec![vb([-1.0, 0.0, -1.0], [2.0, 4.0, 2.0], [8.0, 16.0])]),
+        vpart([1.0, 20.0, 0.0], -s, vec![vb([-1.0, 0.0, -1.0], [2.0, 4.0, 2.0], [0.0, 16.0])]),
+    ]
+}
+
+/// Araignée (SpiderModel) : 8 pattes inclinées qui balaient (Y) et se lèvent (Z).
+fn spider(v: &View) -> Vec<Part> {
+    let pos = v.limb * 0.6662;
+    let sp = v.limb_amount;
+    let swing = |ph: f32| -((pos * 2.0 + ph).cos() * 0.4) * sp;
+    let step = |ph: f32| ((pos + ph).sin() * 0.4).abs() * sp;
+    use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+    let (y8, z58) = (0.3926991, 0.58119464);
+    let right = || vec![vb([-15.0, -1.0, -1.0], [16.0, 2.0, 2.0], [18.0, 0.0])];
+    let left = || vec![VBox { mirror: true, ..vb([-1.0, -1.0, -1.0], [16.0, 2.0, 2.0], [18.0, 0.0]) }];
+    let mut p = vec![
+        vpart([0.0, 15.0, -3.0], v.pitch.to_radians(), vec![vb([-4.0, -4.0, -8.0], [8.0, 8.0, 8.0], [32.0, 4.0])]),
+        vpart([0.0, 15.0, 0.0], 0.0, vec![vb([-3.0, -3.0, -3.0], [6.0, 6.0, 6.0], [0.0, 0.0])]),
+        vpart([0.0, 15.0, 9.0], 0.0, vec![vb([-5.0, -4.0, -6.0], [10.0, 8.0, 12.0], [0.0, 12.0])]),
+    ];
+    // (z du pivot, rotation Y, rotation Z, phase du balancement, phase du pas)
+    for (z, ry, rz, ph_s, ph_t) in [(2.0, FRAC_PI_4, FRAC_PI_4, 0.0, 0.0), (1.0, y8, z58, PI, PI), (0.0, -y8, z58, FRAC_PI_2, FRAC_PI_2), (-1.0, -FRAC_PI_4, FRAC_PI_4, 3.0 * FRAC_PI_2, 3.0 * FRAC_PI_2)] {
+        let (sw, st) = (swing(ph_s), step(ph_t));
+        p.push(vpart_r([-4.0, 15.0, z], [0.0, ry + sw, -rz + st], right()));
+        p.push(vpart_r([4.0, 15.0, z], [0.0, -ry - sw, rz - st], left()));
+    }
+    p
+}
+
+/// Enderman : humanoïde aux membres de 30 pixels (EndermanModel), mouvements atténués.
+fn enderman(v: &View) -> Vec<Part> {
+    let s = ((v.limb * 0.6662).cos() * 1.4 * v.limb_amount * 0.5).clamp(-0.4, 0.4);
+    let a = ((v.limb * 0.6662).cos() * v.limb_amount * 0.5).clamp(-0.4, 0.4);
+    let limb = |uv_mirror: bool, top: f32| vec![VBox { mirror: uv_mirror, ..vb([-1.0, top, -1.0], [2.0, 30.0, 2.0], [56.0, 0.0]) }];
+    vec![
+        vpart([0.0, -13.0, 0.0], v.pitch.to_radians(), vec![vb([-4.0, -8.0, -4.0], [8.0, 8.0, 8.0], [0.0, 0.0]), VBox { inflate: -0.5, ..vb([-4.0, -8.0, -4.0], [8.0, 8.0, 8.0], [0.0, 16.0]) }]),
+        vpart([0.0, -14.0, 0.0], 0.0, vec![vb([-4.0, 0.0, -2.0], [8.0, 12.0, 4.0], [32.0, 16.0])]),
+        vpart([-5.0, -12.0, 0.0], a, limb(false, -2.0)),
+        vpart([5.0, -12.0, 0.0], -a, limb(true, -2.0)),
+        vpart([-2.0, -5.0, 0.0], -s, limb(false, 0.0)),
+        vpart([2.0, -5.0, 0.0], s, limb(true, 0.0)),
+    ]
+}
+
 /// Objet au sol : son icône, qui tourne sur elle-même et flotte (comme le jeu, vue des deux côtés).
 fn dropped_item(v: &View, uv: [f32; 4], out: &mut (Vec<Vertex>, Vec<u32>)) {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -287,29 +475,53 @@ const SHADE: [f32; 6] = [0.5, 1.0, 0.8, 0.8, 0.6, 0.6];
 /// Ajoute les sommets des entités (pour le pipeline opaque, atlas d'interface).
 pub fn build(views: &[View], atlas: &UiAtlas, out: &mut (Vec<Vertex>, Vec<u32>)) {
     for v in views {
+        let baby_tex: String;
         let layers: Vec<(&str, Vec<Part>, [f32; 2])> = match v.kind {
             "player" => {
                 let (tex, slim) = match &v.skin {
                     Some(sk) if atlas.uv(&sk.sprite).is_some() => (sk.sprite.as_str(), sk.slim),
-                    _ => ("entity/player", false),
+                    _ => ("entity/player/wide/steve", false),
                 };
                 vec![(tex, player(v, slim), [64.0, 64.0])]
             }
-            "zombie" | "husk" | "drowned" => vec![(
-                match v.kind {
-                    "husk" => "entity/husk",
-                    "drowned" => "entity/drowned",
-                    _ => "entity/zombie",
-                },
-                humanoid(v, false, true, true),
-                [64.0, 64.0],
-            )],
-            "skeleton" | "stray" => vec![(if v.kind == "stray" { "entity/stray" } else { "entity/skeleton" }, humanoid(v, true, false, false), [64.0, 32.0])],
-            "creeper" => vec![("entity/creeper", creeper(v), [64.0, 32.0])],
-            "pig" => vec![("entity/pig", pig(v), [64.0, 64.0])],
-            "cow" => vec![("entity/cow", cow(v), [64.0, 64.0])],
-            "sheep" => vec![("entity/sheep", sheep(v), [64.0, 32.0]), ("entity/sheep_wool", sheep_wool(v), [64.0, 32.0])],
-            "chicken" => vec![("entity/chicken", chicken(v), [64.0, 32.0])],
+            "zombie" | "husk" | "drowned" => {
+                let base = match v.kind {
+                    "husk" => "entity/zombie/husk",
+                    "drowned" => "entity/zombie/drowned",
+                    _ => "entity/zombie/zombie",
+                };
+                if v.baby {
+                    baby_tex = format!("{base}_baby");
+                    vec![(baby_tex.as_str(), baby_zombie(v), [64.0, 64.0])]
+                } else {
+                    vec![(base, humanoid(v, false, true, true), [64.0, 64.0])]
+                }
+            }
+            "skeleton" | "stray" => vec![(if v.kind == "stray" { "entity/skeleton/stray" } else { "entity/skeleton/skeleton" }, humanoid(v, true, false, false), [64.0, 32.0])],
+            "creeper" => vec![("entity/creeper/creeper", creeper(v), [64.0, 32.0])],
+            "pig" | "cow" | "chicken" => {
+                let model = v.variant.as_ref().map(|x| x.1.as_str()).unwrap_or("");
+                let def = format!("entity/{0}/{0}_temperate{1}", v.kind, if v.baby { "_baby" } else { "" });
+                baby_tex = v.variant.as_ref().map(|x| x.0.clone()).filter(|t| atlas.uv(t).is_some()).unwrap_or(def);
+                let tex = baby_tex.as_str();
+                match (v.kind, v.baby) {
+                    ("pig", true) => vec![(tex, baby_pig(v), [32.0, 32.0])],
+                    ("pig", false) if model == "cold" => vec![(tex, cold_pig(v), [64.0, 64.0])],
+                    ("pig", false) => vec![(tex, pig(v), [64.0, 64.0])],
+                    ("cow", true) => vec![(tex, baby_cow(v), [64.0, 64.0])],
+                    ("cow", false) => vec![(tex, cow_variant(v, model), [64.0, 64.0])],
+                    ("chicken", true) => vec![(tex, baby_chicken(v), [16.0, 16.0])],
+                    (_, _) if model == "cold" => vec![(tex, cold_chicken(v), [64.0, 32.0])],
+                    _ => vec![(tex, chicken(v), [64.0, 32.0])],
+                }
+            }
+            "sheep" if v.baby => vec![("entity/sheep/sheep_baby", baby_sheep(v), [64.0, 32.0])],
+            "sheep" => vec![("entity/sheep/sheep", sheep(v), [64.0, 32.0]), ("entity/sheep/sheep_wool", sheep_wool(v), [64.0, 32.0])],
+            "spider" | "cave_spider" => {
+                let tex = if v.kind == "spider" { "entity/spider/spider" } else { "entity/spider/cave_spider" };
+                vec![(tex, spider(v), [64.0, 32.0]), ("entity/spider/spider_eyes", spider(v), [64.0, 32.0])]
+            }
+            "enderman" => vec![("entity/enderman/enderman", enderman(v), [64.0, 32.0]), ("entity/enderman/enderman_eyes", enderman(v), [64.0, 32.0])],
             "item" => {
                 if let Some(uv) = v.icon.as_deref().and_then(|n| atlas.uv(n)) {
                     dropped_item(v, uv, out);
@@ -326,19 +538,27 @@ pub fn build(views: &[View], atlas: &UiAtlas, out: &mut (Vec<Vertex>, Vec<u32>))
             continue;
         }
         for (tex, parts, tex_size) in layers {
-            draw_parts(v, atlas.uv(tex).unwrap(), &parts, tex_size, out);
+            // Yeux de l'araignée et de l'enderman : toujours éclairés.
+            draw_parts(v, atlas.uv(tex).unwrap(), &parts, tex_size, tex.ends_with("_eyes"), out);
         }
     }
 }
 
-fn draw_parts(v: &View, uv: [f32; 4], parts: &[Part], tex_size: [f32; 2], out: &mut (Vec<Vertex>, Vec<u32>)) {
+fn draw_parts(v: &View, uv: [f32; 4], parts: &[Part], tex_size: [f32; 2], glow: bool, out: &mut (Vec<Vertex>, Vec<u32>)) {
     {
         let (du, dv) = ((uv[2] - uv[0]) / tex_size[0], (uv[3] - uv[1]) / tex_size[1]);
-        let to_world = Mat4::from_translation(v.pos) * Mat4::from_rotation_y(-v.yaw.to_radians()) * Mat4::from_scale(Vec3::splat(1.0 / 16.0));
-        let light = [v.light.0 * 17, v.light.1 * 17, 0, 0];
+        let scale = if v.kind == "cave_spider" { 0.7 } else { 1.0 };
+        let to_world = Mat4::from_translation(v.pos) * Mat4::from_rotation_y(-v.yaw.to_radians()) * Mat4::from_scale(Vec3::splat(scale / 16.0));
+        let light = if glow { [255, 255, 0, 0] } else { [v.light.0 * 17, v.light.1 * 17, 0, 0] };
         for part in parts {
             let pv = Vec3::from(part.pivot);
-            let m = to_world * Mat4::from_translation(pv) * Mat4::from_rotation_x(part.rot_x) * Mat4::from_translation(-pv);
+            let mut m = to_world;
+            if let Some((pp, rx)) = part.parent {
+                let pp = Vec3::from(pp);
+                m = m * Mat4::from_translation(pp) * Mat4::from_rotation_x(rx) * Mat4::from_translation(-pp);
+            }
+            let rot = Mat4::from_rotation_z(part.rot_yz[1]) * Mat4::from_rotation_y(part.rot_yz[0]) * Mat4::from_rotation_x(part.rot_x);
+            let m = m * Mat4::from_translation(pv) * rot * Mat4::from_translation(-pv);
             for c in &part.cubes {
                 for (n, corners, r) in faces(c) {
                     let k = (SHADE[n] * 255.0) as u8;

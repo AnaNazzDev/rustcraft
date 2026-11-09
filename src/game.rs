@@ -338,7 +338,7 @@ impl Game {
     fn update_sky_base(&mut self, dt: f32) {
         let target = (|| {
             let loaded = self.loaded.as_ref()?;
-            let world = self.client()?.world()?;
+            let world = self.client()?.world().ok()?;
             let w = world.read();
             let p = self.pos_cur.floor().as_ivec3();
             // Moyenne de 5 points (centre + 4 à 8 blocs), pour adoucir les frontières.
@@ -381,7 +381,8 @@ impl Game {
             self.ents.clear();
             return Vec::new();
         };
-        let min_y = client.world().map(|w| w.read().chunks.min_y()).unwrap_or(-64);
+        let world_arc = client.world().ok();
+        let min_y = world_arc.as_ref().map(|w| w.read().chunks.min_y()).unwrap_or(-64);
         let mut ecs = client.ecs.write();
         let me = ecs.get::<WorldName>(client.entity).cloned();
         let mut q = ecs.query_filtered::<
@@ -426,9 +427,27 @@ impl Game {
             } else {
                 None
             };
+            use azalea::entity::metadata::{AbstractAgeableBaby, ChickenVariant, CowVariant, PigVariant, ZombieBaby};
+            use azalea::registry::DataRegistry;
+            let baby = ecs.get::<AbstractAgeableBaby>(e).is_some_and(|b| b.0) || ecs.get::<ZombieBaby>(e).is_some_and(|b| b.0);
+            let variant_id = match kind {
+                "pig" => ecs.get::<PigVariant>(e).map(|v| ("minecraft:pig_variant", v.0.protocol_id())),
+                "cow" => ecs.get::<CowVariant>(e).map(|v| ("minecraft:cow_variant", v.0.protocol_id())),
+                "chicken" => ecs.get::<ChickenVariant>(e).map(|v| ("minecraft:chicken_variant", v.0.protocol_id())),
+                _ => None,
+            };
+            let variant = variant_id.and_then(|(reg, id)| {
+                let w = world_arc.as_ref()?.read();
+                let entry = w.registries.extra.get(&azalea::Identifier::new(reg))?.map.get_index(id as usize)?.1;
+                let tex = entry.string(if baby { "baby_asset_id" } else { "asset_id" })?.to_str();
+                let model = entry.string("model").map(|m| m.to_str().into_owned()).unwrap_or_default();
+                Some((tex.trim_start_matches("minecraft:").to_string(), model))
+            });
             out.push(crate::entities::View {
                 kind,
                 skin,
+                baby,
+                variant,
                 pos: ip - anchor,
                 yaw: look.y_rot(),
                 pitch: look.x_rot(),

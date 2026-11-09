@@ -107,9 +107,9 @@ impl UiAtlas {
                 pieces.push((format!("celestial/{t}"), img));
             }
         }
-        for (name, path) in crate::entities::TEXTURES {
+        for path in crate::entities::TEXTURES {
             if let Some(img) = res.read_png(&format!("minecraft/textures/{path}.png")) {
-                pieces.push((name.to_string(), img));
+                pieces.push((path.to_string(), img));
             }
         }
         for d in crate::skins::DEFAULTS {
