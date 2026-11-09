@@ -17,6 +17,8 @@ pub struct Ctx {
     pub selected: bool,
     /// Objet tenu sous le pointeur dans un inventaire.
     pub carried: bool,
+    /// Contexte d'affichage (`display_context`) ; vide = « gui ».
+    pub display: &'static str,
 }
 
 /// Un modèle à dessiner, avec ses teintes par calque (RGB).
@@ -86,7 +88,7 @@ pub fn resolve(v: &Value, ctx: &Ctx, out: &mut Vec<Layer>) {
         }
         "select" => {
             let value: Option<String> = match prop(v) {
-                "display_context" => Some("gui".into()),
+                "display_context" => Some(if ctx.display.is_empty() { "gui" } else { ctx.display }.into()),
                 "custom_model_data" => ctx.strings.get(index(v)).cloned(),
                 _ => None,
             };

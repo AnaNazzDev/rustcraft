@@ -547,6 +547,64 @@ impl ModelBaker<'_> {
     }
 }
 
+/// Modèle d'objet en 3D (entités d'affichage, objets tenus) : quads en repère modèle
+/// (0..1), ou calques plats, plus la transformation `display.<ctx>` (rotation en degrés,
+/// translation en blocs, échelle).
+pub enum Model3d {
+    Elements(Baked),
+    Flat(Vec<String>),
+}
+
+pub struct DisplayXf {
+    pub rot: Vec3,
+    pub trans: Vec3,
+    pub scale: Vec3,
+}
+
+impl ModelBaker<'_> {
+    pub fn model_3d(&mut self, model: &str, ctx: &str) -> Option<(Model3d, Option<DisplayXf>)> {
+        let mut generated = false;
+        let mut has_elements = false;
+        let mut disp: Option<Value> = None;
+        let mut cur = Some(model.to_string());
+        for _ in 0..32 {
+            let Some(m) = cur.take() else { break };
+            let (_, mp) = split_id(&m);
+            if mp == "builtin/generated" || mp == "item/generated" {
+                generated = true;
+            }
+            let Some(json) = self.model(&m) else { break };
+            has_elements |= json.get("elements").is_some();
+            if disp.is_none() && !ctx.is_empty() {
+                disp = json.get("display").and_then(|d| d.get(ctx)).cloned();
+            }
+            cur = json.get("parent").and_then(|p| p.as_str()).map(|s| s.to_string());
+        }
+        // Comme ItemTransform : translation /16 bornée à ±5 blocs, échelle bornée à 4.
+        let xf = disp.map(|d| {
+            let g = |k: &str, def: f32| d.get(k).and_then(|a| a.as_array()).map(|a| Vec3::new(f(a, 0), f(a, 1), f(a, 2))).unwrap_or(Vec3::splat(def));
+            DisplayXf { rot: g("rotation", 0.0), trans: (g("translation", 0.0) / 16.0).clamp(Vec3::splat(-5.0), Vec3::splat(5.0)), scale: g("scale", 1.0).clamp(Vec3::splat(-4.0), Vec3::splat(4.0)) }
+        });
+        let (textures, _) = self.resolve(model);
+        if !has_elements {
+            let mut layers = Vec::new();
+            if generated {
+                for i in 0..8 {
+                    let Some(t) = textures.get(&format!("layer{i}")).and_then(|t| Self::texture_ref(&textures, t)) else { break };
+                    layers.push(t);
+                }
+            }
+            if layers.is_empty() {
+                layers.extend(textures.get("particle").and_then(|t| Self::texture_ref(&textures, t)));
+            }
+            return (!layers.is_empty()).then_some((Model3d::Flat(layers), xf));
+        }
+        let mut baked = Baked::default();
+        self.bake_model(model, 0.0, 0.0, false, Tint::Grass, &mut baked);
+        Some((Model3d::Elements(baked), xf))
+    }
+}
+
 /// Trouve le premier modèle simple d'une définition d'objet, avec ses teintes.
 fn find_item_model(v: &Value) -> Option<(String, Vec<Option<u32>>)> {
     match v {

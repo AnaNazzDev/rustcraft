@@ -76,8 +76,22 @@ pub struct Renderer {
     tex_layout: wgpu::BindGroupLayout,
     atlas_bg: Option<wgpu::BindGroup>,
     ui_bg: Option<wgpu::BindGroup>,
+    /// Atlas des modèles des entités d'affichage (textures des packs, à la demande).
+    model_bg: Option<wgpu::BindGroup>,
     sections: HashMap<[i32; 3], SectionGpu>,
     pub triangles: u64,
+}
+
+type Mesh = (Vec<Vertex>, Vec<u32>);
+
+/// Entités à dessiner, par texture : atlas d'interface (mobs, objets au sol), atlas des
+/// modèles (item_display), atlas des blocs (block_display) ; texte (text_display, translucide).
+#[derive(Default)]
+pub struct DispMeshes {
+    pub ui: Mesh,
+    pub model: Mesh,
+    pub block: Mesh,
+    pub text: Mesh,
 }
 
 pub enum Target {
@@ -263,6 +277,7 @@ impl Renderer {
             tex_layout,
             atlas_bg: None,
             ui_bg: None,
+            model_bg: None,
             sections: HashMap::new(),
             triangles: 0,
         })
@@ -349,6 +364,10 @@ impl Renderer {
         self.atlas_bg = Some(self.texture_bg(img, false));
     }
 
+    pub fn set_model_atlas(&mut self, img: &image::RgbaImage) {
+        self.model_bg = Some(self.texture_bg(img, false));
+    }
+
     pub fn set_ui_atlas(&mut self, img: &image::RgbaImage) {
         self.ui_bg = Some(self.texture_bg(img, false));
     }
@@ -387,7 +406,7 @@ impl Renderer {
     /// Dessine une image. `anchor` : origine des coordonnées des sommets du monde.
     /// `celestial` : quads du soleil et de la lune (4 sommets chacun), positions relatives à l'œil,
     /// UV dans l'atlas d'interface.
-    pub fn render(&mut self, cam: &Camera, anchor: Vec3, sky: [f32; 4], celestial: &[Vertex], ents: (&[Vertex], &[u32]), ui: (&[UiVertex], &[u32])) -> Option<image::RgbaImage> {
+    pub fn render(&mut self, cam: &Camera, anchor: Vec3, sky: [f32; 4], celestial: &[Vertex], ents: &DispMeshes, ui: (&[UiVertex], &[u32])) -> Option<image::RgbaImage> {
         let aspect = self.size.0 as f32 / self.size.1 as f32;
         let mut rel = Camera { eye: cam.eye - anchor, yaw: cam.yaw, pitch: cam.pitch, fov_deg: cam.fov_deg, far: cam.far };
         rel.far = cam.far;
@@ -500,16 +519,21 @@ impl Renderer {
                         tris += l.count as u64 / 3;
                     }
                 }
-                // Entités : opaques, textures dans l'atlas d'interface.
-                if let (Some(uibg), false) = (&self.ui_bg, ents.1.is_empty()) {
-                    let vb = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(ents.0), usage: wgpu::BufferUsages::VERTEX });
-                    let ib = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(ents.1), usage: wgpu::BufferUsages::INDEX });
-                    pass.set_bind_group(1, uibg, &[]);
+                // Entités : opaques ; chaque lot avec son atlas.
+                for (bg, m) in [(self.ui_bg.as_ref(), &ents.ui), (self.model_bg.as_ref(), &ents.model), (Some(atlas), &ents.block)] {
+                    let Some(bg) = bg else { continue };
+                    if m.1.is_empty() {
+                        continue;
+                    }
+                    let vb = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&m.0), usage: wgpu::BufferUsages::VERTEX });
+                    let ib = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&m.1), usage: wgpu::BufferUsages::INDEX });
+                    pass.set_bind_group(1, bg, &[]);
                     pass.set_vertex_buffer(0, vb.slice(..));
                     pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..ents.1.len() as u32, 0, 0..1);
-                    pass.set_bind_group(1, atlas, &[]);
+                    pass.draw_indexed(0..m.1.len() as u32, 0, 0..1);
+                    tris += m.1.len() as u64 / 3;
                 }
+                pass.set_bind_group(1, atlas, &[]);
                 pass.set_pipeline(&self.trans_pipe);
                 for (_, s, _) in visible.iter().rev() {
                     if let Some(l) = &s.translucent {
@@ -518,6 +542,15 @@ impl Renderer {
                         pass.draw_indexed(0..l.count, 0, 0..1);
                         tris += l.count as u64 / 3;
                     }
+                }
+                // Texte des text_display (fond semi-transparent).
+                if let (Some(uibg), false) = (&self.ui_bg, ents.text.1.is_empty()) {
+                    let vb = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&ents.text.0), usage: wgpu::BufferUsages::VERTEX });
+                    let ib = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&ents.text.1), usage: wgpu::BufferUsages::INDEX });
+                    pass.set_bind_group(1, uibg, &[]);
+                    pass.set_vertex_buffer(0, vb.slice(..));
+                    pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..ents.text.1.len() as u32, 0, 0..1);
                 }
             }
             self.triangles = tris;

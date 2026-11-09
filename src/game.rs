@@ -6,6 +6,7 @@ use crate::atlas::Atlas;
 use crate::mesh::{mesh_section, BlockRegistry, MeshData, Neighborhood};
 use crate::models::{self, ModelBaker};
 use crate::net::Net;
+use crate::render::DispMeshes;
 use crate::render::{Camera, Renderer};
 use crate::ui::{self, Rect, Ui, UiAtlas};
 use azalea::block::BlockState;
@@ -107,6 +108,8 @@ pub struct Game {
     pack_status: Arc<Mutex<Option<String>>>,
     skins: crate::skins::Skins,
     icons: Mutex<crate::icons::Icons>,
+    /// Modèles 3D des entités d'affichage et leur atlas.
+    dmodels: crate::display::Models,
     /// Liste des joueurs affichée (Tab maintenu, ou bouton tactile).
     pub show_tab: bool,
     sound: crate::sound::Sounds,
@@ -241,6 +244,7 @@ impl Game {
             pack_status: Arc::new(Mutex::new(None)),
             skins: Default::default(),
             icons: Default::default(),
+            dmodels: Default::default(),
             show_tab: false,
             my_skin: None,
             tab: Vec::new(),
@@ -474,14 +478,22 @@ impl Game {
     }
 
     /// Entités visibles (sauf soi), positions relatives à `anchor`, interpolées entre deux ticks.
-    fn gather_entities(&mut self, anchor: Vec3) -> Vec<crate::entities::View> {
+    fn gather_entities(&mut self, anchor: Vec3) -> (Vec<crate::entities::View>, Vec<DispInst>) {
         use azalea::ecs::prelude::{Entity, With, Without};
-        use azalea::entity::{dimensions::EntityDimensions, metadata::ItemItem, Dead, EntityKindComponent, EntityUuid, LocalEntity, LookDirection, Position};
+        use azalea::entity::{dimensions::EntityDimensions, metadata::{Invisible, ItemItem}, Dead, EntityKindComponent, EntityUuid, LocalEntity, LookDirection, Position};
+        use azalea::core::entity_id::MinecraftEntityId;
         use azalea::player::GameProfileComponent;
         use azalea::world::WorldName;
         let Some(client) = self.client() else {
             self.ents.clear();
-            return Vec::new();
+            return (Vec::new(), Vec::new());
+        };
+        // Montures et durées d'interpolation de position des entités d'affichage (copiées
+        // avant de prendre l'ECS).
+        let (passengers, posrot) = {
+            let st = self.net.state.lock();
+            let d = &st.displays;
+            (d.passengers.clone(), d.displays.iter().map(|(k, v)| (*k, v.posrot)).collect::<HashMap<i32, i32>>())
         };
         if let Ok(me) = client.component::<GameProfileComponent>() {
             let custom = crate::skins::from_profile(&me.properties);
@@ -496,14 +508,22 @@ impl Game {
         let mut ecs = client.ecs.write();
         let me = ecs.get::<WorldName>(client.entity).cloned();
         let mut q = ecs.query_filtered::<
-            (Entity, &Position, &EntityKindComponent, &LookDirection, &EntityDimensions, &WorldName, Option<&ItemItem>, Option<&EntityUuid>, Option<&GameProfileComponent>),
+            (Entity, &Position, &EntityKindComponent, &LookDirection, &EntityDimensions, &WorldName, Option<&ItemItem>, Option<&EntityUuid>, Option<&GameProfileComponent>, Option<&MinecraftEntityId>),
             (Without<LocalEntity>, Without<Dead>, With<Position>),
         >();
+        // Pour les montures : position (monde), lacet, type et hauteur de chaque entité.
+        let mut bodies: HashMap<i32, (Vec3, f32, String, f32)> = HashMap::new();
+        let mut slots: HashMap<i32, (bool, usize)> = HashMap::new();
+        let mut disps: Vec<DispInst> = Vec::new();
+        if let (Some(id), Some(p), Some(look)) = (ecs.get::<MinecraftEntityId>(client.entity), ecs.get::<Position>(client.entity), ecs.get::<LookDirection>(client.entity)) {
+            let h = ecs.get::<EntityDimensions>(client.entity).map(|d| d.height).unwrap_or(1.8);
+            bodies.insert(id.0, (Vec3::new(p.x as f32, p.y as f32, p.z as f32), look.y_rot(), "player".into(), h));
+        }
         self.skins.poll();
         let now = Instant::now();
         let mut seen = Vec::new();
         let mut out = Vec::new();
-        for (e, pos, kind, look, dims, world, item, uuid, profile) in q.iter(&ecs) {
+        for (e, pos, kind, look, dims, world, item, uuid, profile, net_id) in q.iter(&ecs) {
             if Some(world) != me.as_ref() {
                 continue;
             }
@@ -524,10 +544,27 @@ impl Game {
             } else if tr.at.elapsed().as_secs_f32() > 0.1 {
                 tr.amount *= 0.9;
             }
-            let t = (tr.at.elapsed().as_secs_f32() / 0.05).min(1.0);
+            // Entités d'affichage : la position glisse sur « teleport_duration » ticks.
+            let ticks = net_id.and_then(|i| posrot.get(&i.0)).map(|d| (*d).max(1) as f32).unwrap_or(1.0);
+            let t = (tr.at.elapsed().as_secs_f32() / (0.05 * ticks)).min(1.0);
             let ip = tr.prev.lerp(tr.cur, t);
             let light = crate::light::at(ip.x.floor() as i32, (ip.y + 0.5).floor() as i32, ip.z.floor() as i32, min_y);
             let kind = kind.0.to_str().trim_start_matches("minecraft:");
+            if let Some(id) = net_id {
+                bodies.insert(id.0, (ip, look.y_rot(), kind.to_string(), dims.height));
+            }
+            if let Some(id) = net_id.filter(|i| posrot.contains_key(&i.0)) {
+                slots.insert(id.0, (true, disps.len()));
+                disps.push(DispInst { id: id.0, pos: ip - anchor, yaw: look.y_rot(), pitch: look.x_rot(), light });
+                continue;
+            }
+            // Invisibles (support des modèles ModelEngine…), boîtes d'interaction et marqueurs : rien à dessiner.
+            if matches!(kind, "interaction" | "marker" | "area_effect_cloud") || ecs.get::<Invisible>(e).is_some_and(|i| i.0) {
+                continue;
+            }
+            if let Some(id) = net_id {
+                slots.insert(id.0, (false, out.len()));
+            }
             let skin = if kind == "player" {
                 let uuid = profile.map(|p| p.uuid).or(uuid.map(|u| **u)).unwrap_or_default();
                 let custom = profile.and_then(|p| crate::skins::from_profile(&p.properties));
@@ -571,7 +608,35 @@ impl Game {
             });
         }
         self.ents.retain(|e, _| seen.contains(e));
-        out
+        // Passagers : placés sur le point d'attache de leur monture (Entity.positionRider),
+        // en plusieurs passes pour les montures elles-mêmes montées.
+        for _ in 0..4 {
+            let mut moved = false;
+            for (veh, list) in &passengers {
+                let Some((vp, vyaw, vkind, vh)) = bodies.get(veh).cloned() else { continue };
+                let at = vp + crate::display::rotate_attach(crate::display::passenger_attachment(&vkind, vh), vyaw);
+                for pid in list {
+                    let Some(b) = bodies.get_mut(pid) else { continue };
+                    let np = at - crate::display::vehicle_attachment(&b.2);
+                    if b.0 != np {
+                        b.0 = np;
+                        moved = true;
+                    }
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
+        for (id, (is_disp, i)) in &slots {
+            let Some(b) = bodies.get(id) else { continue };
+            if *is_disp {
+                disps[*i].pos = b.0 - anchor;
+            } else {
+                out[*i].pos = b.0 - anchor;
+            }
+        }
+        (out, disps)
     }
 
     fn world_bounds(world: &azalea::world::World) -> (i32, i32) {
@@ -657,6 +722,7 @@ impl Game {
                     *self.reg_slot.lock() = Some(l.reg.clone());
                     self.sound.set_resources(l.res.clone());
                     self.icons.lock().set_resources(l.res.clone());
+                    self.dmodels.set_resources(l.res.clone());
                     self.loaded = Some(l);
                     self.ui_uploaded = false;
                     self.skins.mark_all_dirty();
@@ -1218,9 +1284,9 @@ impl Game {
         self.update_sounds();
         let sky = self.sky_now();
 
-        let views = match self.anchor {
+        let (views, disps) = match self.anchor {
             Some(a) if matches!(self.screen, Screen::Game | Screen::Chat | Screen::Pause | Screen::Inventory) => self.gather_entities(a),
-            _ => Vec::new(),
+            _ => (Vec::new(), Vec::new()),
         };
         let (w, h) = (r.size.0 as f32, r.size.1 as f32);
         let Some(loaded) = &self.loaded else {
@@ -1242,7 +1308,7 @@ impl Game {
                 y += size * 1.4;
             }
             let (verts, idx) = (std::mem::take(&mut ui.verts), std::mem::take(&mut ui.idx));
-            return r.render(&cam, Vec3::ZERO, [0.1, 0.1, 0.12, 1.0], &[], (&[], &[]), (&verts, &idx));
+            return r.render(&cam, Vec3::ZERO, [0.1, 0.1, 0.12, 1.0], &[], &DispMeshes::default(), (&verts, &idx));
         };
         let mut ui = Ui::new(&loaded.ui, w, h);
         let in_world = matches!(self.screen, Screen::Game | Screen::Chat | Screen::Pause | Screen::Inventory) && self.anchor.is_some();
@@ -1285,7 +1351,17 @@ impl Game {
         let celestial = if in_world { self.celestial(&loaded.ui, cam.far) } else { Vec::new() };
         let mut ents = (Vec::new(), Vec::new());
         crate::entities::build(&views, &loaded.ui, &mut ents);
-        r.render(&cam, anchor, sky, &celestial, (&ents.0, &ents.1), (&verts, &idx))
+        let mut dm = DispMeshes::default();
+        if !disps.is_empty() {
+            let st = self.net.state.lock();
+            build_displays(&st.displays, &mut self.dmodels, loaded, &disps, (self.yaw, self.pitch), &mut dm);
+        }
+        if self.dmodels.dirty {
+            r.set_model_atlas(&self.dmodels.image);
+            self.dmodels.dirty = false;
+        }
+        dm.ui = ents;
+        r.render(&cam, anchor, sky, &celestial, &dm, (&verts, &idx))
     }
 
     fn draw_field(&self, ui: &mut Ui, id: &str, label: &str, value: &str, r: Rect, focused: bool) {
@@ -1871,6 +1947,15 @@ fn stars() -> &'static [(Vec3, f32, f32)] {
     })
 }
 
+/// Entité d'affichage à dessiner (position relative à l'ancre du rendu).
+pub struct DispInst {
+    pub id: i32,
+    pub pos: Vec3,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub light: (u8, u8),
+}
+
 struct EntTrack {
     prev: Vec3,
     cur: Vec3,
@@ -1935,4 +2020,102 @@ fn wrap_text(ui: &Ui, text: &str, max_w: f32, size: f32) -> Vec<String> {
         out.push(line);
     }
     out
+}
+
+/// Maillages des entités d'affichage (repère relatif à l'ancre du rendu).
+fn build_displays(tr: &crate::display::Tracker, models: &mut crate::display::Models, loaded: &Loaded, disps: &[DispInst], cam: (f32, f32), out: &mut DispMeshes) {
+    use crate::display::{block_shade, entity_shade, orientation, Kind};
+    use crate::mesh::Vertex;
+    use glam::Mat4;
+    let now = Instant::now();
+    let push = |m: &mut (Vec<Vertex>, Vec<u32>), pos: [Vec3; 4], uv: [[f32; 2]; 4], color: [u8; 4], light: [u8; 4]| {
+        let base = m.0.len() as u32;
+        for i in 0..4 {
+            m.0.push(Vertex { pos: pos[i].to_array(), uv: uv[i], color, light });
+        }
+        m.1.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    };
+    for d in disps {
+        let Some(net) = tr.displays.get(&d.id) else { continue };
+        let base = Mat4::from_translation(d.pos) * orientation(net.billboard, d.yaw, d.pitch, cam.0, cam.1) * net.tf_at(now).mat();
+        let (sky, blk) = crate::display::light(net.brightness, d.light);
+        let light = [sky * 17, blk * 17, 0, 0];
+        match net.kind {
+            Kind::Item => {
+                let Some(stack) = &net.item else { continue };
+                let Some(mesh) = models.item_mesh(stack, net.item_ctx) else { continue };
+                let m = base * Mat4::from_rotation_y(std::f32::consts::PI);
+                let nm = glam::Mat3::from_mat4(m);
+                for q in mesh.iter() {
+                    let k = if q.shade { entity_shade((nm * q.normal).normalize_or_zero()) } else { 1.0 };
+                    let c = [(q.tint[0] * k * 255.0) as u8, (q.tint[1] * k * 255.0) as u8, (q.tint[2] * k * 255.0) as u8, 255];
+                    push(&mut out.model, q.pos.map(|p| m.transform_point3(p)), q.uv, c, light);
+                }
+            }
+            Kind::Block => {
+                let Some(bs) = net.block else { continue };
+                let Some(b) = loaded.reg.baked.get(bs.id() as usize) else { continue };
+                let nm = glam::Mat3::from_mat4(base);
+                for q in &b.quads {
+                    let (uv0, uvs) = loaded.reg.atlas.rect(q.tex);
+                    let uv = q.uv.map(|u| [uv0[0] + u.x.clamp(0.0005, 0.9995) * uvs[0], uv0[1] + u.y.clamp(0.0005, 0.9995) * uvs[1]]);
+                    let n = nm * Vec3::from(models::DIRS[q.normal].map(|x| x as f32));
+                    let k = if q.shade { block_shade(n) } else { 1.0 };
+                    let t = match q.tint {
+                        models::Tint::None => [1.0; 3],
+                        models::Tint::Foliage | models::Tint::Birch | models::Tint::Spruce => [0.47, 0.67, 0.18],
+                        models::Tint::Water => [0.25, 0.46, 0.89],
+                        _ => [0.57, 0.74, 0.35],
+                    };
+                    let c = [(t[0] * k * 255.0) as u8, (t[1] * k * 255.0) as u8, (t[2] * k * 255.0) as u8, 255];
+                    push(&mut out.block, q.pos.map(|p| base.transform_point3(p)), uv, c, light);
+                }
+            }
+            Kind::Text => {
+                let Some(text) = &net.text else { continue };
+                // Lignes (retours à la ligne du composant).
+                let mut lines: Vec<crate::rich::Line> = vec![Vec::new()];
+                for sp in text {
+                    for (i, part) in sp.text.split('\n').enumerate() {
+                        if i > 0 {
+                            lines.push(Vec::new());
+                        }
+                        if !part.is_empty() {
+                            let mut s = sp.clone();
+                            s.text = part.to_string();
+                            lines.last_mut().unwrap().push(s);
+                        }
+                    }
+                }
+                let mut ui = Ui::new(&loaded.ui, 100000.0, 100000.0);
+                let widths: Vec<f32> = lines.iter().map(|l| ui.rich_width(l, 8.0)).collect();
+                let w = widths.iter().cloned().fold(0.0, f32::max);
+                let h = lines.len() as f32 * 9.0;
+                let bg = net.background as u32;
+                if (bg >> 24) > 0 {
+                    ui.fill(Rect::new(-1.0, -1.0, w + 2.0, h + 1.0), (bg << 8) | (bg >> 24));
+                }
+                for (i, l) in lines.iter().enumerate() {
+                    let x = if net.flags & 0x08 != 0 {
+                        0.0
+                    } else if net.flags & 0x10 != 0 {
+                        w - widths[i]
+                    } else {
+                        (w - widths[i]) / 2.0
+                    };
+                    ui.rich(l, x, i as f32 * 9.0, 8.0);
+                }
+                // TextDisplayRenderer : échelle -0,025, recentrage, texte au-dessus du point.
+                let m = base * Mat4::from_scale(Vec3::splat(-0.025)) * Mat4::from_translation(Vec3::new(1.0 - w / 2.0, -h, 0.0));
+                let alpha = net.opacity as f32 / 255.0;
+                let off = out.text.0.len() as u32;
+                for v in &ui.verts {
+                    let p = m.transform_point3(Vec3::new(v.pos[0], v.pos[1], 0.0));
+                    let a = (v.color[3] as f32 * if net.opacity == 255 || net.opacity == 0 { 1.0 } else { alpha }) as u8;
+                    out.text.0.push(Vertex { pos: p.to_array(), uv: v.uv, color: [v.color[0], v.color[1], v.color[2], a], light });
+                }
+                out.text.1.extend(ui.idx.iter().map(|i| i + off));
+            }
+        }
+    }
 }

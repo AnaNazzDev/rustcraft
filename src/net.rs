@@ -43,6 +43,8 @@ pub struct NetState {
     pub tab_header: String,
     pub sounds: Vec<SoundReq>,
     pub tab_footer: String,
+    /// Entités d'affichage (ModelEngine, hologrammes…) et montures.
+    pub displays: crate::display::Tracker,
 }
 
 /// Son demandé par le serveur : événement (ou état de bloc cassé), lieu ou entité source.
@@ -484,6 +486,9 @@ fn push_chat_rich(s: &mut NetState, line: crate::rich::Line) {
 
 fn handle_event(st: &Shared, ev: Event) {
     let mut s = st.lock();
+    if let Event::Packet(p) = &ev {
+        s.displays.packet(p);
+    }
     match ev {
         Event::Login => {
             crate::diag::trace(false);
@@ -583,6 +588,7 @@ fn handle_event(st: &Shared, ev: Event) {
                     s.tab_footer.clear();
                 }
                 crate::light::clear();
+                s.displays.clear();
                 s.world_reset = true;
                 s.day_time = None;
             }

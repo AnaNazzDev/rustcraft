@@ -73,7 +73,7 @@ fn fs_translucent(i: VOut) -> @location(0) vec4<f32> {
         discard;
     }
     let c = t.rgb * i.color.rgb * lightmap(i.light);
-    return vec4<f32>(fogged(c, i.dist), t.a);
+    return vec4<f32>(fogged(c, i.dist), t.a * i.color.a);
 }
 
 // ---- Interface 2D ----
