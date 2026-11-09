@@ -123,16 +123,6 @@ version = "1"
 version = "0.15"
 optional = true
 
-[target.'cfg(target_os = "android")'.dependencies.jni]
-version = "0.22"
-default-features = false
-
-[target.'cfg(target_os = "android")'.dependencies.once_cell]
-version = "1.9"
-
-[target.'cfg(target_os = "android")'.dependencies.rustls-platform-verifier-android]
-version = "0.2.0"
-
 [target.'cfg(target_os = "android")'.dependencies.webpki]
 version = "0.103"
 default-features = false
@@ -145,11 +135,6 @@ features = [
     "Win32_Security_Cryptography",
 ]
 default-features = false
-
-[target.'cfg(target_os = "android")'.dependencies.webpki]
-version = "0.103"
-default-features = false
-package = "rustls-webpki"
 
 [target.'cfg(target_os = "android")'.dependencies.webpki-root-certs]
 version = "1"
