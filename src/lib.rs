@@ -4,6 +4,8 @@ pub mod diag;
 pub mod entities;
 pub mod game;
 pub mod inv;
+pub mod icons;
+pub mod itemdef;
 pub mod items;
 pub mod lang;
 pub mod light;

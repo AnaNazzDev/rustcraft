@@ -146,6 +146,28 @@ fn shot(data: PathBuf, out: &str) -> anyhow::Result<()> {
         std::thread::sleep(Duration::from_millis(300));
         g.toggle_inventory();
     }
+    if let Some(p) = arg("--tip") {
+        // Infobulle tactile (mode « ? ») sur la 3e case de la barre, et nom de l'objet en main.
+        g.select_slot(2);
+        g.toggle_inventory();
+        g.frame(&mut r);
+        g.press("inv_mode:3", true);
+        g.press("inv:38", true);
+        for _ in 0..4 {
+            g.frame(&mut r);
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        let img = g.frame(&mut r).ok_or_else(|| anyhow::anyhow!("pas d'image"))?;
+        img.save(p)?;
+        g.press("inv_mode:3", true);
+        g.toggle_inventory();
+        for _ in 0..3 {
+            g.frame(&mut r);
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let img = g.frame(&mut r).ok_or_else(|| anyhow::anyhow!("pas d'image"))?;
+        img.save(p.replace(".png", "-main.png"))?;
+    }
     g.net.disconnect();
     Ok(())
 }

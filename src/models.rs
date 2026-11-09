@@ -473,6 +473,31 @@ impl ModelBaker<'_> {
         let (ns, p) = split_id(item);
         let def = self.res.read_json(&format!("{ns}/items/{p}.json"))?;
         let (model, tints) = find_item_model(def.get("model")?)?;
+        self.item_model_from(&model, &tints)
+    }
+
+    /// Modèles à superposer pour une définition d'objet (`ns:id`) dans un contexte donné ;
+    /// repli sur le premier modèle trouvé si l'évaluation ne donne rien.
+    pub fn item_layers(&mut self, item: &str, ctx: &crate::itemdef::Ctx) -> Vec<ItemModel> {
+        let (ns, p) = split_id(item);
+        let Some(def) = self.res.read_json(&format!("{ns}/items/{p}.json")) else { return Vec::new() };
+        let Some(model) = def.get("model") else { return Vec::new() };
+        self.layers_of(model, ctx)
+    }
+
+    /// Comme `item_layers`, à partir du champ `model` déjà lu.
+    pub fn layers_of(&mut self, model: &Value, ctx: &crate::itemdef::Ctx) -> Vec<ItemModel> {
+        let mut layers = Vec::new();
+        crate::itemdef::resolve(model, ctx, &mut layers);
+        if layers.is_empty() {
+            layers.extend(find_item_model(model));
+        }
+        layers.iter().filter_map(|(m, t)| self.item_model_from(m, t)).collect()
+    }
+
+    /// Prépare le modèle d'interface d'un modèle donné (`ns:item/x`) avec ses teintes.
+    pub fn item_model_from(&mut self, model: &str, tints: &[Option<u32>]) -> Option<ItemModel> {
+        let model = model.to_string();
         // Parcours des parents : calques 2D ? éléments ? transformation gui ?
         let mut generated = false;
         let mut has_elements = false;

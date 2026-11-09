@@ -122,6 +122,9 @@ impl UiAtlas {
         for i in 0..crate::skins::SLOTS {
             pieces.push((format!("skin/{i}"), RgbaImage::new(64, 64)));
         }
+        for i in 0..crate::icons::SLOTS {
+            pieces.push((format!("dicon/{i}"), RgbaImage::new(crate::icons::SIZE, crate::icons::SIZE)));
+        }
         if let Some(img) = res.read_png("minecraft/textures/gui/title/background/panorama_0.png") {
             pieces.push(("panorama".into(), image::imageops::resize(&img, 256, 256, image::imageops::FilterType::Triangle)));
         }

@@ -72,6 +72,30 @@ fn flat(res: &Resources, layers: &[(String, Option<u32>)]) -> Option<RgbaImage> 
     out
 }
 
+/// Superpose les icônes de plusieurs modèles (définitions `composite`) ; `size` force la
+/// taille de sortie, sinon c'est la plus grande des couches.
+pub fn render_layers(res: &Resources, atlas: &Atlas, ms: &[ItemModel], size: Option<u32>) -> Option<RgbaImage> {
+    let imgs: Vec<RgbaImage> = ms.iter().filter_map(|m| render(res, atlas, m)).collect();
+    if imgs.len() == 1 && size.is_none() {
+        return imgs.into_iter().next();
+    }
+    let s = size.unwrap_or_else(|| imgs.iter().map(|i| i.width()).max().unwrap_or(16).clamp(16, 64));
+    if imgs.is_empty() {
+        return None;
+    }
+    let mut out = RgbaImage::new(s, s);
+    for img in imgs {
+        let img = if img.dimensions() == (s, s) {
+            img
+        } else {
+            let f = if img.width() > s { image::imageops::FilterType::Triangle } else { image::imageops::FilterType::Nearest };
+            image::imageops::resize(&img, s, s, f)
+        };
+        image::imageops::overlay(&mut out, &img, 0, 0);
+    }
+    Some(out)
+}
+
 fn rgb(c: u32) -> [f32; 3] {
     [((c >> 16) & 255) as f32 / 255.0, ((c >> 8) & 255) as f32 / 255.0, (c & 255) as f32 / 255.0]
 }

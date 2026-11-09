@@ -106,6 +106,7 @@ pub struct Game {
     pack_done_rx: mpsc::Receiver<(String, anyhow::Result<PathBuf>)>,
     pack_status: Arc<Mutex<Option<String>>>,
     skins: crate::skins::Skins,
+    icons: Mutex<crate::icons::Icons>,
     /// Liste des joueurs affichée (Tab maintenu, ou bouton tactile).
     pub show_tab: bool,
     sound: crate::sound::Sounds,
@@ -239,6 +240,7 @@ impl Game {
             pack_done_rx,
             pack_status: Arc::new(Mutex::new(None)),
             skins: Default::default(),
+            icons: Default::default(),
             show_tab: false,
             my_skin: None,
             tab: Vec::new(),
@@ -654,6 +656,7 @@ impl Game {
                     r.set_atlas(&l.reg.atlas.image);
                     *self.reg_slot.lock() = Some(l.reg.clone());
                     self.sound.set_resources(l.res.clone());
+                    self.icons.lock().set_resources(l.res.clone());
                     self.loaded = Some(l);
                     self.ui_uploaded = false;
                     self.skins.mark_all_dirty();
@@ -681,6 +684,12 @@ impl Game {
             if self.skins.blit(&mut l.ui) {
                 self.ui_uploaded = false;
             }
+            let mut icons = self.icons.lock();
+            icons.poll();
+            if icons.blit(&mut l.ui) {
+                self.ui_uploaded = false;
+            }
+            drop(icons);
             if !self.ui_uploaded {
                 r.set_ui_atlas(&l.ui.image);
                 self.ui_uploaded = true;
@@ -1393,13 +1402,16 @@ impl Game {
         }
     }
 
-    fn draw_stack(ui: &mut Ui, stack: &azalea_inventory::ItemStack, r: Rect) {
+    /// Dessine une pile : icône propre à ses composants si le pack en définit une
+    /// (`selected` : case active du hotbar, `carried` : sous le pointeur), sinon celle de l'objet.
+    fn draw_stack(&self, ui: &mut Ui, stack: &azalea_inventory::ItemStack, r: Rect, selected: bool, carried: bool) {
         if stack.is_empty() {
             return;
         }
         let s = r.w / 16.0;
-        let name = format!("item:{}", stack.kind().to_str());
-        if !ui.sprite(&name, r, 0xFFFFFFFF) {
+        let own = self.icons.lock().sprite(stack, selected, carried);
+        let drawn = own.is_some_and(|n| ui.sprite(&n, r, 0xFFFFFFFF)) || ui.sprite(&format!("item:{}", stack.kind().to_str()), r, 0xFFFFFFFF);
+        if !drawn {
             ui.fill(Rect::new(r.x + 4.0 * s, r.y + 4.0 * s, 8.0 * s, 8.0 * s), 0xFF00FFC0);
         }
         let n = stack.count();
@@ -1466,7 +1478,7 @@ impl Game {
             let id = format!("inv:{i}");
             ui.zone(&id, Rect::new(r.x - s, r.y - s, 18.0 * s, 18.0 * s));
             if let Some(st) = menu.slot(*i) {
-                Self::draw_stack(ui, st, r);
+                self.draw_stack(ui, st, r, false, false);
             }
             if !self.touch_mode && hover.as_deref() == Some(id.as_str()) {
                 ui.fill(r, 0xFFFFFF80);
@@ -1501,7 +1513,7 @@ impl Game {
         // Objet tenu : sous le pointeur.
         if !carried.is_empty() {
             let r = Rect::new(self.pointer.0 - 8.0 * s, self.pointer.1 - 8.0 * s, 16.0 * s, 16.0 * s);
-            Self::draw_stack(ui, &carried, r);
+            self.draw_stack(ui, &carried, r, false, true);
         }
         if let Some(lines) = tip {
             // En tactile, l'infobulle se place au-dessus de la fenêtre (le doigt cache le reste).
@@ -1593,7 +1605,7 @@ impl Game {
             for i in 0..9 {
                 let Some(stack) = menu.slot(start + i) else { continue };
                 let r = Rect::new(hb.x + (3.0 + i as f32 * 20.0) * s, hb.y + 3.0 * s, 16.0 * s, 16.0 * s);
-                Self::draw_stack(ui, stack, r);
+                self.draw_stack(ui, stack, r, i == self.slot as usize, false);
             }
             // Nom de l'objet en main quand il change (comme le jeu : 2 s puis fondu).
             if let Some(stack) = menu.slot(start + self.slot as usize).filter(|st| !st.is_empty()) {
@@ -1789,8 +1801,9 @@ fn load_assets(data: &PathBuf, status: &Mutex<String>, rt: &tokio::runtime::Hand
         use azalea::registry::Registry;
         let mut id = 1;
         while let Some(k) = ItemKind::from_u32(id) {
-            if let Some(m) = baker.item_model(k.to_str()) {
-                item_models.push((k.to_str().to_string(), m));
+            let ms = baker.item_layers(k.to_str(), &crate::itemdef::Ctx::default());
+            if !ms.is_empty() {
+                item_models.push((k.to_str().to_string(), ms));
             }
             id += 1;
         }
@@ -1808,7 +1821,7 @@ fn load_assets(data: &PathBuf, status: &Mutex<String>, rt: &tokio::runtime::Hand
     *status.lock() = "Icônes des objets…".into();
     let icons: Vec<(String, image::RgbaImage)> = item_models
         .iter()
-        .filter_map(|(name, m)| crate::items::render(&res, &atlas, m).map(|img| (format!("item:{name}"), img)))
+        .filter_map(|(name, ms)| crate::items::render_layers(&res, &atlas, ms, None).map(|img| (format!("item:{name}"), img)))
         .collect();
     log::info!("{} icônes d'objets sur {} objets", icons.len(), item_models.len());
     log::info!(
