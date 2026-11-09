@@ -40,6 +40,7 @@ jobs:
       - name: Captures
         run: |
           export WGPU_BACKEND=vulkan
+          set -o pipefail
           ./target/debug/rustcraft --shot menu.png --menu --size 1280x800 || true
           ./target/debug/rustcraft --shot touch.png --menu --touch --size 1280x800 || true
           ./target/debug/rustcraft --shot world.png --server localhost --offline Bot --wait 25 --pitch 20 --size 1280x800 --touch 2>&1 | tail -40

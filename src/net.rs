@@ -35,10 +35,31 @@ struct AuthCache {
     name: String,
 }
 
+type LocalJob = Box<dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> + Send>;
+
 pub struct Net {
     pub rt: tokio::runtime::Runtime,
     pub state: Shared,
     data: PathBuf,
+    /// Thread réseau : azalea lance sa boucle ECS avec `spawn_local`, il lui faut un `LocalSet` qui tourne en continu.
+    local: tokio::sync::mpsc::UnboundedSender<LocalJob>,
+}
+
+fn spawn_local_thread() -> tokio::sync::mpsc::UnboundedSender<LocalJob> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<LocalJob>();
+    std::thread::Builder::new()
+        .name("reseau".into())
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime réseau");
+            let local = tokio::task::LocalSet::new();
+            local.block_on(&rt, async move {
+                while let Some(job) = rx.recv().await {
+                    tokio::task::spawn_local(job());
+                }
+            });
+        })
+        .expect("thread réseau");
+    tx
 }
 
 impl Net {
@@ -56,7 +77,7 @@ impl Net {
                 }
             }
         }
-        Net { rt, state, data }
+        Net { rt, state, data, local: spawn_local_thread() }
     }
 
     fn auth_path(&self) -> PathBuf {
@@ -113,7 +134,7 @@ impl Net {
         if let Some(c) = st.lock().client.take() {
             c.disconnect();
         }
-        self.rt.spawn(async move {
+        let _ = self.local.send(Box::new(move || Box::pin(async move {
             let account = match offline_name {
                 Some(n) => Account::offline(&n),
                 None => match microsoft_account(&path).await {
@@ -143,7 +164,7 @@ impl Net {
             let mut s = st.lock();
             s.connected = false;
             s.client = None;
-        });
+        })));
     }
 
     pub fn disconnect(&self) {
