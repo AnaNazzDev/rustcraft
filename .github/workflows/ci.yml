@@ -43,6 +43,7 @@ jobs:
           ./target/debug/rustcraft --shot menu.png --menu --size 1280x800 || true
           ./target/debug/rustcraft --shot touch.png --menu --touch --size 1280x800 || true
           ./target/debug/rustcraft --shot world.png --server localhost --offline Bot --wait 25 --pitch 20 --size 1280x800 --touch 2>&1 | tail -40
+          ls -la *.png; test -f menu.png && test -f touch.png && test -f world.png
       - name: Journal serveur
         if: always()
         run: tail -30 ci/server/logs/latest.log || true

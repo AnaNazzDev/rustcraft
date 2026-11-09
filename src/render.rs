@@ -179,7 +179,8 @@ impl Renderer {
         });
         let screen_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("screen"),
-            size: 16,
+            // Même taille que la caméra : les deux pipelines partagent la mise en page du groupe 0.
+            size: std::mem::size_of::<CamUniform>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
