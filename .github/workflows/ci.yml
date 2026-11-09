@@ -51,6 +51,19 @@ jobs:
           # Variantes chaud/froid, bébés, araignées, enderman (de jour).
           ./target/debug/rustcraft --shot mobs.png --server localhost --offline Bot --wait 30 --pitch 15 --size 1280x800 --chat "/time set 6000;/fill ~-8 ~-1 ~-2 ~8 ~-1 ~16 grass_block;/fill ~-8 ~ ~-2 ~8 ~8 ~16 air;/kill @e[type=!player];/summon pig ~-5 ~ ~5 {NoAI:1b,Rotation:[180f,0f],variant:\"minecraft:cold\"};/summon pig ~-3 ~ ~4 {NoAI:1b,Rotation:[180f,0f],Age:-24000};/summon cow ~-1 ~ ~6 {NoAI:1b,Rotation:[180f,0f],variant:\"minecraft:warm\"};/summon cow ~2 ~ ~6 {NoAI:1b,Rotation:[180f,0f],variant:\"minecraft:cold\"};/summon cow ~4 ~ ~4 {NoAI:1b,Rotation:[180f,0f],Age:-24000};/summon chicken ~0 ~ ~3 {NoAI:1b,Rotation:[180f,0f],variant:\"minecraft:cold\"};/summon chicken ~1 ~ ~3 {NoAI:1b,Rotation:[180f,0f],Age:-24000};/summon sheep ~6 ~ ~6 {NoAI:1b,Rotation:[180f,0f],Age:-24000};/summon zombie ~-2 ~ ~3 {NoAI:1b,Rotation:[180f,0f],IsBaby:1b};/summon spider ~-4 ~ ~10 {NoAI:1b,Rotation:[180f,0f]};/summon cave_spider ~0 ~ ~9 {NoAI:1b,Rotation:[180f,0f]};/summon enderman ~4 ~ ~11 {NoAI:1b,Rotation:[180f,0f]}" 2>&1 | grep -vE "^\s*$" | tail -20 || true
           ls -la *.png; test -f menu.png && test -f touch.png && test -f world.png
+      - name: Sons (sortie PulseAudio virtuelle)
+        continue-on-error: true
+        run: |
+          sudo apt-get install -y -qq pulseaudio pulseaudio-utils libasound2-plugins > /dev/null
+          pulseaudio -D --exit-idle-time=-1
+          sleep 2
+          pactl load-module module-null-sink sink_name=nul
+          pactl set-default-sink nul
+          (parec -d nul.monitor --format=s16le --rate=44100 --channels=2 > sound.raw &)
+          sleep 1
+          ./target/debug/rustcraft --shot sound.png --server localhost --offline Bot --wait 22 --size 320x200 --chat "/playsound minecraft:entity.cow.ambient master Bot ~ ~ ~ 1 1;/playsound minecraft:entity.pig.ambient master Bot ~4 ~ ~ 1 1;/playsound minecraft:block.note_block.harp master Bot ~-4 ~ ~ 1 1;/playsound minecraft:entity.cow.ambient master Bot ~ ~ ~ 1 1;/playsound minecraft:entity.chicken.ambient master Bot ~ ~ ~ 1 1" 2>&1 | grep -iE "audio|sons|son " | tail
+          pkill -INT parec; sleep 1
+          python3 -c "import array;a=array.array('h',open('sound.raw','rb').read());l=a[0::2];r=a[1::2];print('secondes',len(l)/44100,'crête G',max(map(abs,l),default=0),'crête D',max(map(abs,r),default=0),'non nuls',sum(1 for x in a if abs(x)>200))"
       - name: Journal serveur
         if: always()
         run: tail -30 ci/server/logs/latest.log || true

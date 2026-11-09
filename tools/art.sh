@@ -2,7 +2,7 @@
 # Télécharge les artefacts du dernier run dans /workspace/tmp/rc-art (captures + apk)
 set -e
 sh /workspace/rustcraft/tools/gh.sh "/repos/AnaNazzDev/rustcraft/actions/runs?per_page=1" > /workspace/tmp/rc-run.json
-RUN=$(python3 -c "import json;print(json.load(open('/workspace/tmp/rc-run.json'))['workflow_runs'][0]['id'])")
+RUN=${1:-$(python3 -c "import json;print(json.load(open('/workspace/tmp/rc-run.json'))['workflow_runs'][0]['id'])")}
 mkdir -p /workspace/tmp/rc-art
 for a in $(sh /workspace/rustcraft/tools/gh.sh /repos/AnaNazzDev/rustcraft/actions/runs/$RUN/artifacts | python3 -c "import json,sys;[print(f\"{a['id']}:{a['name']}\") for a in json.load(sys.stdin)['artifacts']]"); do
   id=${a%%:*}; n=${a##*:}
