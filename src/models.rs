@@ -68,6 +68,10 @@ pub struct Baked {
     /// Fluide à dessiner : 1 = eau, 2 = lave.
     pub fluid: u8,
     pub fluid_level: u8,
+    /// Lumière émise (0..15).
+    pub emit: u8,
+    /// Atténuation de la lumière qui traverse le bloc (15 = opaque).
+    pub damp: u8,
 }
 
 /// Registre des textures référencées par les modèles.
@@ -195,6 +199,8 @@ impl<'a> ModelBaker<'a> {
         let block = state.to_trait();
         let id = block.id().trim_start_matches("minecraft:").to_string();
         let props = block.property_map();
+        out.emit = crate::light::emission(&id, &props);
+        out.damp = crate::light::base_damp(&id, &props);
 
         match id.as_str() {
             "water" | "bubble_column" => {
@@ -323,6 +329,9 @@ pub fn finalize(b: &mut Baked, tex_opaque: &[bool], tex_translucent: &[bool]) {
         if full {
             b.opaque_faces |= 1 << c;
         }
+    }
+    if b.opaque_faces == 0x3F {
+        b.damp = 15;
     }
 }
 

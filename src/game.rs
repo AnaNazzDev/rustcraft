@@ -345,7 +345,7 @@ impl Game {
             let ip = tr.prev.lerp(tr.cur, t);
             let light = crate::light::at(ip.x.floor() as i32, (ip.y + 0.5).floor() as i32, ip.z.floor() as i32, min_y);
             out.push(crate::entities::View {
-                kind: kind.0.to_str(),
+                kind: kind.0.to_str().trim_start_matches("minecraft:"),
                 pos: ip - anchor,
                 yaw: look.y_rot(),
                 pitch: look.x_rot(),
@@ -388,14 +388,19 @@ impl Game {
         }
 
         let client = self.client();
-        let (reset, loaded, unloaded, dirty, light_dirty) = {
+        let (reset, loaded, unloaded, dirty, mut light_dirty, light_changes) = {
             let mut s = self.net.state.lock();
+            // On laisse à azalea le temps d'appliquer le changement de bloc avant de relire le monde.
+            let ready = |t: &Instant| t.elapsed().as_millis() >= 60;
+            let changes: Vec<[i32; 3]> = s.light_changes.iter().filter(|c| ready(&c.1)).map(|c| c.0).collect();
+            s.light_changes.retain(|c| !ready(&c.1));
             (
                 std::mem::take(&mut s.world_reset),
                 std::mem::take(&mut s.chunks_loaded),
                 std::mem::take(&mut s.chunks_unloaded),
                 std::mem::take(&mut s.dirty_blocks),
                 std::mem::take(&mut s.light_dirty),
+                changes,
             )
         };
         if reset {
@@ -435,6 +440,18 @@ impl Game {
         }
         let Some(anchor) = self.anchor else { return };
         let (ymin, ymax) = Self::world_bounds(&world.read());
+        if !light_changes.is_empty() {
+            if let Some(l) = &self.loaded {
+                let w = world.read();
+                let (min_y, height) = (w.chunks.min_y(), w.chunks.height() as i32);
+                let touched = crate::light::relight(&light_changes, min_y, height, |x, y, z| {
+                    let st = w.get_block_state(azalea::BlockPos::new(x, y, z))?;
+                    let b = l.reg.get(st);
+                    Some((b.emit, b.damp))
+                });
+                light_dirty.extend(touched);
+            }
+        }
         for [cx, cz] in loaded {
             for y in ymin..ymax {
                 self.pending.insert([cx, y, cz]);

@@ -27,6 +27,8 @@ pub struct NetState {
     pub ms_logged: Option<String>,
     /// Sections dont la lumière a changé : (chunk x, index de section brut, chunk z).
     pub light_dirty: Vec<[i32; 3]>,
+    /// Blocs modifiés dont la lumière est à recalculer (avec l'heure de réception).
+    pub light_changes: Vec<([i32; 3], std::time::Instant)>,
     /// Heure du monde (ticks de l'horloge principale), son débit et l'instant de réception.
     pub day_time: Option<(u64, f32, std::time::Instant)>,
 }
@@ -227,9 +229,15 @@ fn handle_event(st: &Shared, ev: Event) {
             ClientboundGamePacket::BlockUpdate(b) => {
                 let (x, y, z) = (b.pos.x, b.pos.y, b.pos.z);
                 mark_block(&mut s, x, y, z);
+                s.light_changes.push(([x, y, z], std::time::Instant::now()));
             }
             ClientboundGamePacket::SectionBlocksUpdate(b) => {
                 let sp = &b.section_pos;
+                let now = std::time::Instant::now();
+                for st in &b.states {
+                    let p = [sp.x * 16 + st.pos.x as i32, sp.y * 16 + st.pos.y as i32, sp.z * 16 + st.pos.z as i32];
+                    s.light_changes.push((p, now));
+                }
                 for dx in -1..=1 {
                     for dy in -1..=1 {
                         for dz in -1..=1 {
