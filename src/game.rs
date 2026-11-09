@@ -10,7 +10,7 @@ use crate::render::{Camera, Renderer};
 use crate::ui::{self, Rect, Ui, UiAtlas};
 use azalea::block::BlockState;
 use azalea::{SprintDirection, WalkDirection};
-use glam::{Vec2, Vec3};
+use glam::{IVec3, Vec2, Vec3};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -136,6 +136,8 @@ pub struct Game {
     done_rx: mpsc::Receiver<([i32; 3], Option<MeshData>)>,
     pos_prev: Vec3,
     pos_cur: Vec3,
+    /// Couleur du ciel du biome courant (fondu).
+    sky_base: Vec3,
     pos_time: Instant,
     /// Suivi des autres entités : position interpolée et balancement des membres.
     ents: HashMap<azalea::ecs::entity::Entity, EntTrack>,
@@ -246,6 +248,7 @@ impl Game {
             done_rx,
             pos_prev: Vec3::ZERO,
             pos_cur: Vec3::ZERO,
+            sky_base: Vec3::new(0.47, 0.65, 1.0),
             ents: HashMap::new(),
             pos_time: now,
             last_frame: now,
@@ -331,8 +334,31 @@ impl Game {
         out
     }
 
+    /// Couleur du ciel du biome où se trouve le joueur, avec un fondu (comme les transitions du jeu).
+    fn update_sky_base(&mut self, dt: f32) {
+        let target = (|| {
+            let loaded = self.loaded.as_ref()?;
+            let world = self.client()?.world()?;
+            let w = world.read();
+            let p = self.pos_cur.floor().as_ivec3();
+            // Moyenne de 5 points (centre + 4 à 8 blocs), pour adoucir les frontières.
+            let mut acc = Vec3::ZERO;
+            let mut n = 0.0;
+            for o in [IVec3::ZERO, IVec3::new(8, 0, 0), IVec3::new(-8, 0, 0), IVec3::new(0, 0, 8), IVec3::new(0, 0, -8)] {
+                if let Some(t) = loaded.reg.biome_at(&w, p + o) {
+                    acc += Vec3::from_array(t.sky);
+                    n += 1.0;
+                }
+            }
+            (n > 0.0).then(|| acc / n)
+        })();
+        let target = target.unwrap_or(Vec3::new(0.47, 0.65, 1.0));
+        let k = 1.0 - (-dt.max(0.0) * 1.5).exp();
+        self.sky_base = self.sky_base.lerp(target, k.min(1.0));
+    }
+
     fn sky_now(&self) -> [f32; 4] {
-        let base = [0.47f32, 0.65, 1.0];
+        let base = self.sky_base.to_array();
         let Some((_, angle)) = self.day_now() else {
             return [base[0], base[1], base[2], 1.0];
         };
@@ -1032,6 +1058,7 @@ impl Game {
         let t = (self.pos_time.elapsed().as_secs_f32() / 0.05).min(1.0);
         let eye = self.pos_prev.lerp(self.pos_cur, t);
         let cam = Camera { eye, yaw: self.yaw, pitch: self.pitch, fov_deg: 70.0, far: (self.cfg.render_distance as f32 + 1.0) * 16.0 };
+        self.update_sky_base(dt);
         let sky = self.sky_now();
 
         let views = match self.anchor {
@@ -1316,7 +1343,7 @@ impl Game {
                     name: p.display_name.as_ref().map(|d| d.to_string()).unwrap_or_else(|| p.profile.name.clone()),
                     skin,
                     latency: p.latency,
-                    spectator: p.gamemode == azalea::GameMode::Spectator,
+                    spectator: p.gamemode == azalea::core::game_type::GameMode::Spectator,
                 }
             })
             .collect();

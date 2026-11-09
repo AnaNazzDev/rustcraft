@@ -96,7 +96,29 @@ impl BlockRegistry {
         }
         let foliage = col("foliage_color").unwrap_or_else(|| sample(&self.foliage_map, 0x77AB2F));
         let water = col("water_color").unwrap_or(0x3F76E4);
-        BiomeTint { grass: rgb(grass), foliage: rgb(foliage), water: rgb(water) }
+        // 26.2 : ciel et brouillard sont des attributs d'environnement du biome (visual/sky_color...).
+        let attrs = b.compound("attributes");
+        let attr = |name: &str| -> Option<u32> {
+            let a = attrs?;
+            let t = a.get(name).or_else(|| a.get(name.trim_start_matches("minecraft:")))?;
+            if let Some(i) = t.int() {
+                return Some(i as u32 & 0xFFFFFF);
+            }
+            let s = t.string()?.to_str();
+            u32::from_str_radix(s.trim_start_matches('#'), 16).ok().map(|v| v & 0xFFFFFF)
+        };
+        let sky = attr("minecraft:visual/sky_color").or_else(|| col("sky_color")).unwrap_or(0x78A7FF);
+        let fog = attr("minecraft:visual/fog_color").or_else(|| col("fog_color")).unwrap_or(0xC0D8FF);
+        BiomeTint { grass: rgb(grass), foliage: rgb(foliage), water: rgb(water), sky: rgb(sky), fog: rgb(fog) }
+    }
+
+    /// Teinte du biome à une position du monde (None si le tronçon n'est pas chargé).
+    pub fn biome_at(&self, world: &World, p: IVec3) -> Option<BiomeTint> {
+        let min_y = world.chunks.min_y();
+        let ch = world.chunks.get(&ChunkPos::new(p.x.div_euclid(16), p.z.div_euclid(16)))?;
+        let bp = ChunkBlockPos { x: p.x.rem_euclid(16) as u8, y: p.y.clamp(min_y, min_y + world.chunks.height() as i32 - 1), z: p.z.rem_euclid(16) as u8 };
+        let b = ch.read().get_biome(ChunkBiomePos::from(&bp), min_y)?;
+        self.biome_table(world).get(u32::from(b) as usize).copied()
     }
 }
 
@@ -105,11 +127,13 @@ pub struct BiomeTint {
     pub grass: [f32; 3],
     pub foliage: [f32; 3],
     pub water: [f32; 3],
+    pub sky: [f32; 3],
+    pub fog: [f32; 3],
 }
 
 impl Default for BiomeTint {
     fn default() -> Self {
-        BiomeTint { grass: rgb(0x91BD59), foliage: rgb(0x77AB2F), water: rgb(0x3F76E4) }
+        BiomeTint { grass: rgb(0x91BD59), foliage: rgb(0x77AB2F), water: rgb(0x3F76E4), sky: rgb(0x78A7FF), fog: rgb(0xC0D8FF) }
     }
 }
 
@@ -242,7 +266,7 @@ impl Neighborhood {
                     }
                 }
                 let f = |a: [f32; 3]| a.map(|v| v / 25.0);
-                tints[(z * 16 + x) as usize] = BiomeTint { grass: f(acc[0]), foliage: f(acc[1]), water: f(acc[2]) };
+                tints[(z * 16 + x) as usize] = BiomeTint { grass: f(acc[0]), foliage: f(acc[1]), water: f(acc[2]), ..BiomeTint::default() };
             }
         }
         Some(Neighborhood { states, tints, light })
