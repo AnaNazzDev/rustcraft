@@ -1,0 +1,98 @@
+//! Version PC (test) : `rustcraft` ouvre une fenêtre.
+//! Mode capture sans fenêtre (CI) :
+//! `rustcraft --shot out.png --server localhost:25565 --offline Bot --wait 20 [--yaw 0 --pitch 20] [--touch] [--menu]`
+
+use rustcraft::game::{Game, Screen};
+use rustcraft::render::{Renderer, Target};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+fn arg(name: &str) -> Option<String> {
+    let a: Vec<String> = std::env::args().collect();
+    a.iter().position(|x| x == name).and_then(|i| a.get(i + 1).cloned())
+}
+
+fn flag(name: &str) -> bool {
+    std::env::args().any(|x| x == name)
+}
+
+fn main() {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,azalea=warn,wgpu=warn,naga=warn")).init();
+    let data = PathBuf::from(arg("--data").unwrap_or_else(|| "rustcraft-data".into()));
+    if let Some(out) = arg("--shot") {
+        std::process::exit(match shot(data, &out) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("ÉCHEC : {e:#}");
+                1
+            }
+        });
+    }
+    let el = winit::event_loop::EventLoop::new().expect("event loop");
+    rustcraft::run(el, data);
+}
+
+fn shot(data: PathBuf, out: &str) -> anyhow::Result<()> {
+    let (w, h) = arg("--size")
+        .and_then(|s| s.split_once('x').map(|(a, b)| (a.parse().unwrap_or(1280), b.parse().unwrap_or(720))))
+        .unwrap_or((1280, 720));
+    let mut r = pollster::block_on(Renderer::new(Target::Offscreen(w, h)))?;
+    let mut g = Game::new(data);
+    g.touch_mode = flag("--touch");
+    let t0 = Instant::now();
+    while g.loaded.is_none() {
+        g.frame(&mut r);
+        if t0.elapsed() > Duration::from_secs(300) {
+            anyhow::bail!("ressources non chargées : {}", g.loading.lock());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    eprintln!("ressources chargées en {:.1} s", t0.elapsed().as_secs_f32());
+    if flag("--menu") {
+        let img = g.frame(&mut r).ok_or_else(|| anyhow::anyhow!("pas d'image"))?;
+        img.save(out)?;
+        return Ok(());
+    }
+    let server = arg("--server").unwrap_or_else(|| "localhost".into());
+    g.cfg.address = server;
+    if let Some(n) = arg("--offline") {
+        g.cfg.offline_name = n;
+    }
+    g.cfg.render_distance = arg("--rd").and_then(|v| v.parse().ok()).unwrap_or(6);
+    g.connect(true);
+    let wait: u64 = arg("--wait").and_then(|v| v.parse().ok()).unwrap_or(20);
+    let t1 = Instant::now();
+    while t1.elapsed() < Duration::from_secs(wait) {
+        g.frame(&mut r);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if let Some(cmds) = arg("--chat") {
+        for c in cmds.split(';') {
+            if let Some(cl) = g.net.state.lock().client.clone() {
+                cl.chat(c.to_string());
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let t2 = Instant::now();
+        while t2.elapsed() < Duration::from_secs(5) {
+            g.frame(&mut r);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    g.yaw = arg("--yaw").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    g.pitch = arg("--pitch").and_then(|v| v.parse().ok()).unwrap_or(15.0);
+    g.flush_meshes(&mut r, 60.0);
+    g.frame(&mut r);
+    std::thread::sleep(Duration::from_millis(200));
+    let img = g.frame(&mut r).ok_or_else(|| anyhow::anyhow!("pas d'image"))?;
+    let st = g.net.state.lock();
+    eprintln!("écran={:?} connecté={} statut='{}' sections={} triangles={}", g.screen, st.connected, st.status, r.section_count(), r.triangles);
+    let ok = st.connected && r.section_count() > 0;
+    drop(st);
+    img.save(out)?;
+    if g.screen != Screen::Game || !ok {
+        anyhow::bail!("monde non affiché (voir la capture)");
+    }
+    g.net.disconnect();
+    Ok(())
+}

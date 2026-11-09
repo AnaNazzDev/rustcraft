@@ -1,0 +1,319 @@
+//! Interface 2D : atlas d'interface (police du jeu, hotbar, viseur), texte,
+//! boutons et zones tactiles.
+
+use crate::assets::{split_id, Resources};
+use crate::render::UiVertex;
+use image::RgbaImage;
+use std::collections::HashMap;
+
+#[derive(Clone, Copy)]
+pub struct Glyph {
+    uv: [f32; 4],
+    /// Taille en pixels « police » et décalage vertical.
+    w: f32,
+    h: f32,
+    y: f32,
+    advance: f32,
+}
+
+pub struct UiAtlas {
+    pub image: RgbaImage,
+    sprites: HashMap<String, [f32; 4]>,
+    glyphs: HashMap<char, Glyph>,
+    white: [f32; 4],
+}
+
+impl UiAtlas {
+    pub fn build(res: &Resources) -> UiAtlas {
+        let mut pieces: Vec<(String, RgbaImage)> = Vec::new();
+        let mut white = RgbaImage::new(4, 4);
+        white.pixels_mut().for_each(|p| *p = image::Rgba([255, 255, 255, 255]));
+        pieces.push(("white".into(), white));
+        for s in ["hud/crosshair", "hud/hotbar", "hud/hotbar_selection", "hud/heart/full", "hud/heart/container", "hud/heart/half", "hud/food_full", "hud/food_empty", "hud/food_half", "widget/button", "widget/button_highlighted"] {
+            if let Some(img) = res.read_png(&format!("minecraft/textures/gui/sprites/{s}.png")) {
+                pieces.push((s.to_string(), img));
+            }
+        }
+        if let Some(img) = res.read_png("minecraft/textures/gui/title/background/panorama_0.png") {
+            pieces.push(("panorama".into(), image::imageops::resize(&img, 256, 256, image::imageops::FilterType::Triangle)));
+        }
+        if let Some(img) = res.read_png("minecraft/textures/block/dirt.png") {
+            pieces.push(("dirt".into(), img));
+        }
+        // Police bitmap du jeu.
+        let font = res.read_json("minecraft/font/include/default.json").or_else(|| res.read_json("minecraft/font/default.json"));
+        let mut font_sheets: Vec<(usize, i32, i32, Vec<Vec<char>>)> = Vec::new();
+        if let Some(providers) = font.as_ref().and_then(|f| f.get("providers")).and_then(|p| p.as_array()) {
+            for p in providers {
+                if p.get("type").and_then(|t| t.as_str()) != Some("bitmap") {
+                    continue;
+                }
+                let Some(file) = p.get("file").and_then(|f| f.as_str()) else { continue };
+                let (ns, path) = split_id(file);
+                let Some(img) = res.read_png(&format!("{ns}/textures/{path}")) else { continue };
+                let height = p.get("height").and_then(|h| h.as_i64()).unwrap_or(8) as i32;
+                let ascent = p.get("ascent").and_then(|h| h.as_i64()).unwrap_or(7) as i32;
+                let chars: Vec<Vec<char>> = p
+                    .get("chars")
+                    .and_then(|c| c.as_array())
+                    .map(|a| a.iter().filter_map(|r| r.as_str()).map(|r| r.chars().collect()).collect())
+                    .unwrap_or_default();
+                font_sheets.push((pieces.len(), height, ascent, chars));
+                pieces.push((format!("font:{file}"), img));
+            }
+        }
+
+        // Rangement simple en étagères.
+        let width = 1024u32;
+        let mut x = 0u32;
+        let mut y = 0u32;
+        let mut shelf = 0u32;
+        let mut places = Vec::new();
+        for (_, img) in &pieces {
+            if x + img.width() > width {
+                x = 0;
+                y += shelf + 1;
+                shelf = 0;
+            }
+            places.push((x, y));
+            x += img.width() + 1;
+            shelf = shelf.max(img.height());
+        }
+        let height = (y + shelf + 1).next_power_of_two();
+        let mut image = RgbaImage::new(width, height);
+        let (fw, fh) = (width as f32, height as f32);
+        let mut sprites = HashMap::new();
+        for ((name, img), (px, py)) in pieces.iter().zip(&places) {
+            image::imageops::replace(&mut image, img, *px as i64, *py as i64);
+            sprites.insert(name.clone(), [*px as f32 / fw, *py as f32 / fh, (px + img.width()) as f32 / fw, (py + img.height()) as f32 / fh]);
+        }
+        let mut glyphs = HashMap::new();
+        for (piece, height, ascent, rows) in font_sheets.into_iter().rev() {
+            let (_, img) = &pieces[piece];
+            let (px, py) = places[piece];
+            let nrows = rows.len().max(1) as u32;
+            let ncols = rows.first().map(|r| r.len()).unwrap_or(16).max(1) as u32;
+            let cw = img.width() / ncols;
+            let ch = img.height() / nrows;
+            let scale = height as f32 / ch as f32;
+            for (r, row) in rows.iter().enumerate() {
+                for (c, chr) in row.iter().enumerate() {
+                    if *chr == '\0' || *chr == ' ' {
+                        continue;
+                    }
+                    let (gx, gy) = (c as u32 * cw, r as u32 * ch);
+                    let mut wmax = 0;
+                    for xx in 0..cw {
+                        for yy in 0..ch {
+                            if img.get_pixel(gx + xx, gy + yy)[3] > 0 {
+                                wmax = wmax.max(xx + 1);
+                            }
+                        }
+                    }
+                    if wmax == 0 {
+                        continue;
+                    }
+                    let ax = px + gx;
+                    let ay = py + gy;
+                    glyphs.insert(
+                        *chr,
+                        Glyph {
+                            uv: [ax as f32 / fw, ay as f32 / fh, (ax + wmax) as f32 / fw, (ay + ch) as f32 / fh],
+                            w: wmax as f32 * scale,
+                            h: ch as f32 * scale,
+                            y: (7 - ascent) as f32,
+                            advance: wmax as f32 * scale + 1.0,
+                        },
+                    );
+                }
+            }
+        }
+        let white = sprites["white"];
+        let white = [white[0] + 0.5 / fw, white[1] + 0.5 / fh, white[0] + 2.0 / fw, white[1] + 2.0 / fh];
+        UiAtlas { image, sprites, glyphs, white }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Rect {
+    pub fn new(x: f32, y: f32, w: f32, h: f32) -> Rect {
+        Rect { x, y, w, h }
+    }
+    pub fn contains(&self, px: f32, py: f32) -> bool {
+        px >= self.x && py >= self.y && px < self.x + self.w && py < self.y + self.h
+    }
+    pub fn center(&self) -> (f32, f32) {
+        (self.x + self.w / 2.0, self.y + self.h / 2.0)
+    }
+}
+
+pub fn rgba(c: u32) -> [u8; 4] {
+    [(c >> 24) as u8, (c >> 16) as u8, (c >> 8) as u8, c as u8]
+}
+
+/// Constructeur d'une image d'interface (mode immédiat).
+pub struct Ui<'a> {
+    pub atlas: &'a UiAtlas,
+    pub verts: Vec<UiVertex>,
+    pub idx: Vec<u32>,
+    /// Taille d'un pixel d'interface en pixels écran.
+    pub scale: f32,
+    pub width: f32,
+    pub height: f32,
+    /// Zones cliquables de cette image : (identifiant, zone).
+    pub zones: Vec<(String, Rect)>,
+}
+
+impl<'a> Ui<'a> {
+    pub fn new(atlas: &'a UiAtlas, width: f32, height: f32) -> Ui<'a> {
+        let scale = (height / 270.0).floor().clamp(1.0, 8.0);
+        Ui { atlas, verts: Vec::new(), idx: Vec::new(), scale, width, height, zones: Vec::new() }
+    }
+
+    fn quad(&mut self, r: Rect, uv: [f32; 4], color: [u8; 4]) {
+        let b = self.verts.len() as u32;
+        let v = |x, y, u, w| UiVertex { pos: [x, y], uv: [u, w], color };
+        self.verts.push(v(r.x, r.y, uv[0], uv[1]));
+        self.verts.push(v(r.x, r.y + r.h, uv[0], uv[3]));
+        self.verts.push(v(r.x + r.w, r.y + r.h, uv[2], uv[3]));
+        self.verts.push(v(r.x + r.w, r.y, uv[2], uv[1]));
+        self.idx.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
+    }
+
+    pub fn fill(&mut self, r: Rect, color: u32) {
+        let uv = self.atlas.white;
+        self.quad(r, uv, rgba(color));
+    }
+
+    pub fn frame(&mut self, r: Rect, t: f32, color: u32) {
+        self.fill(Rect::new(r.x, r.y, r.w, t), color);
+        self.fill(Rect::new(r.x, r.y + r.h - t, r.w, t), color);
+        self.fill(Rect::new(r.x, r.y, t, r.h), color);
+        self.fill(Rect::new(r.x + r.w - t, r.y, t, r.h), color);
+    }
+
+    pub fn sprite(&mut self, name: &str, r: Rect, color: u32) -> bool {
+        match self.atlas.sprites.get(name).copied() {
+            Some(uv) => {
+                self.quad(r, uv, rgba(color));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Fond en mosaïque (terre assombrie, comme les menus du jeu).
+    pub fn tiled(&mut self, name: &str, r: Rect, tile: f32, color: u32) {
+        let Some(uv) = self.atlas.sprites.get(name).copied() else { return };
+        let mut y = r.y;
+        while y < r.y + r.h {
+            let mut x = r.x;
+            while x < r.x + r.w {
+                self.quad(Rect::new(x, y, tile, tile), uv, rgba(color));
+                x += tile;
+            }
+            y += tile;
+        }
+    }
+
+    pub fn text_width(&self, s: &str, size: f32) -> f32 {
+        let k = size / 8.0;
+        s.chars().map(|c| self.advance(c)).sum::<f32>() * k
+    }
+
+    fn advance(&self, c: char) -> f32 {
+        if c == ' ' {
+            return 4.0;
+        }
+        self.atlas.glyphs.get(&c).map(|g| g.advance).unwrap_or(6.0)
+    }
+
+    /// Texte à la police du jeu ; `size` = hauteur d'une ligne en pixels écran.
+    pub fn text(&mut self, s: &str, x: f32, y: f32, size: f32, color: u32, shadow: bool) -> f32 {
+        let k = size / 8.0;
+        if shadow {
+            let a = color & 0xFF;
+            let sc = ((color >> 2) & 0x3F3F3F00) | a;
+            self.text(s, x + k, y + k, size, sc, false);
+        }
+        let mut cx = x;
+        for c in s.chars() {
+            if let Some(g) = self.atlas.glyphs.get(&c).copied() {
+                self.quad(Rect::new(cx, y + g.y * k, g.w * k, g.h * k), g.uv, rgba(color));
+                cx += g.advance * k;
+            } else {
+                cx += self.advance(c) * k;
+            }
+        }
+        cx - x
+    }
+
+    pub fn text_centered(&mut self, s: &str, cx: f32, y: f32, size: f32, color: u32) {
+        let w = self.text_width(s, size);
+        self.text(s, cx - w / 2.0, y, size, color, true);
+    }
+
+    /// Bouton façon Minecraft ; renvoie sa zone.
+    pub fn button(&mut self, id: &str, label: &str, r: Rect, hot: bool) -> Rect {
+        let s = self.scale;
+        self.fill(r, if hot { 0xFFFFFFFF } else { 0x000000FF });
+        let inner = Rect::new(r.x + s, r.y + s, r.w - 2.0 * s, r.h - 2.0 * s);
+        self.fill(inner, if hot { 0x7B86C6FF } else { 0x6F6F6FFF });
+        self.fill(Rect::new(inner.x, inner.y, inner.w, s), 0xAAAAAAFF);
+        self.fill(Rect::new(inner.x, inner.y + inner.h - s * 2.0, inner.w, s * 2.0), 0x4A4A4AFF);
+        let size = 8.0 * s;
+        self.text_centered(label, r.x + r.w / 2.0, r.y + (r.h - size) / 2.0, size, 0xFFFFFFFF);
+        self.zones.push((id.to_string(), r));
+        r
+    }
+
+    /// Bouton tactile translucide (contrôles façon Bedrock).
+    pub fn touch_button(&mut self, id: &str, label: &str, r: Rect, pressed: bool) {
+        self.fill(r, if pressed { 0xFFFFFF70 } else { 0x00000060 });
+        self.frame(r, self.scale.max(2.0) * 0.5, 0xFFFFFF90);
+        let size = 8.0 * self.scale;
+        self.text_centered(label, r.x + r.w / 2.0, r.y + (r.h - size) / 2.0, size, 0xFFFFFFFF);
+        self.zones.push((id.to_string(), r));
+    }
+
+    pub fn zone(&mut self, id: &str, r: Rect) {
+        self.zones.push((id.to_string(), r));
+    }
+}
+
+/// Clavier virtuel AZERTY (touches : texte, ou identifiants spéciaux).
+pub const KEYBOARD_ROWS: [&[&str]; 4] = [
+    &["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "<-"],
+    &["a", "z", "e", "r", "t", "y", "u", "i", "o", "p", "/", "."],
+    &["q", "s", "d", "f", "g", "h", "j", "k", "l", "m", ":", "_"],
+    &["MAJ", "w", "x", "c", "v", "b", "n", "é", "è", "à", "SPACE", "OK"],
+];
+
+/// Dessine le clavier virtuel en bas d'écran ; zones « key:<touche> ».
+pub fn draw_keyboard(ui: &mut Ui, shift: bool) -> Rect {
+    let rows = KEYBOARD_ROWS.len() as f32;
+    let kh = (ui.height * 0.09).max(40.0);
+    let top = ui.height - kh * rows - 8.0;
+    let area = Rect::new(0.0, top - 6.0, ui.width, ui.height - top + 6.0);
+    ui.fill(area, 0x101010E0);
+    for (r, row) in KEYBOARD_ROWS.iter().enumerate() {
+        let kw = ui.width / row.len() as f32;
+        for (c, key) in row.iter().enumerate() {
+            let rect = Rect::new(c as f32 * kw + 3.0, top + r as f32 * kh + 3.0, kw - 6.0, kh - 6.0);
+            let label = match *key {
+                "SPACE" => "espace".to_string(),
+                k if shift && k.len() == 1 => k.to_uppercase(),
+                k => k.to_string(),
+            };
+            ui.touch_button(&format!("key:{key}"), &label, rect, *key == "MAJ" && shift);
+        }
+    }
+    area
+}

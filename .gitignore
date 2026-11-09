@@ -1,0 +1,4 @@
+target/
+/rustcraft-data/
+*.png
+!docs/*.png

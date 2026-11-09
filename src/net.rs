@@ -1,0 +1,234 @@
+//! Connexion au serveur (azalea) et compte Microsoft, sur un runtime tokio à part.
+
+use azalea::auth::cache::ExpiringValue;
+use azalea::auth::AccessTokenResponse;
+use azalea::protocol::packets::game::ClientboundGamePacket;
+use azalea::{Account, Client, Event};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+#[derive(Default)]
+pub struct NetState {
+    pub status: String,
+    pub client: Option<Client>,
+    pub connected: bool,
+    pub chat: VecDeque<String>,
+    /// Sections à remailler (x, y, z en coordonnées de section).
+    pub dirty_blocks: Vec<[i32; 3]>,
+    pub chunks_loaded: Vec<[i32; 2]>,
+    pub chunks_unloaded: Vec<[i32; 2]>,
+    /// Le monde a changé (connexion, réapparition, dimension) : tout jeter.
+    pub world_reset: bool,
+    /// Code de connexion Microsoft à afficher.
+    pub ms_code: Option<(String, String)>,
+    pub ms_logged: Option<String>,
+}
+
+pub type Shared = Arc<Mutex<NetState>>;
+
+#[derive(Serialize, Deserialize, Default)]
+struct AuthCache {
+    refresh_token: String,
+    name: String,
+}
+
+pub struct Net {
+    pub rt: tokio::runtime::Runtime,
+    pub state: Shared,
+    data: PathBuf,
+}
+
+impl Net {
+    pub fn new(data: PathBuf) -> Self {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime tokio");
+        let state = Shared::default();
+        if let Ok(s) = std::fs::read(data.join("auth.json")) {
+            if let Ok(a) = serde_json::from_slice::<AuthCache>(&s) {
+                if !a.refresh_token.is_empty() {
+                    state.lock().ms_logged = Some(a.name);
+                }
+            }
+        }
+        Net { rt, state, data }
+    }
+
+    fn auth_path(&self) -> PathBuf {
+        self.data.join("auth.json")
+    }
+
+    /// Lance la connexion Microsoft par code (le code s'affiche à l'écran).
+    pub fn microsoft_login(&self) {
+        let st = self.state.clone();
+        let path = self.auth_path();
+        self.rt.spawn(async move {
+            let http = reqwest::Client::new();
+            st.lock().status = "Demande d'un code Microsoft…".into();
+            let code = match azalea::auth::get_ms_link_code(&http, None, None).await {
+                Ok(c) => c,
+                Err(e) => {
+                    st.lock().status = format!("Erreur Microsoft : {e}");
+                    return;
+                }
+            };
+            st.lock().ms_code = Some((code.verification_uri.clone(), code.user_code.clone()));
+            let tok = match azalea::auth::get_ms_auth_token(&http, code, None).await {
+                Ok(t) => t,
+                Err(e) => {
+                    let mut s = st.lock();
+                    s.ms_code = None;
+                    s.status = format!("Connexion Microsoft échouée : {e}");
+                    return;
+                }
+            };
+            st.lock().ms_code = None;
+            match Account::with_microsoft_access_token(tok.clone()).await {
+                Ok(acc) => {
+                    let cache = AuthCache { refresh_token: tok.data.refresh_token.clone(), name: acc.username().to_string() };
+                    let _ = std::fs::write(&path, serde_json::to_vec(&cache).unwrap_or_default());
+                    let mut s = st.lock();
+                    s.ms_logged = Some(cache.name.clone());
+                    s.status = format!("Connecté en tant que {}", cache.name);
+                }
+                Err(e) => st.lock().status = format!("Compte Minecraft introuvable : {e}"),
+            }
+        });
+    }
+
+    pub fn logout(&self) {
+        let _ = std::fs::remove_file(self.auth_path());
+        self.state.lock().ms_logged = None;
+    }
+
+    /// Rejoint un serveur. `offline_name` : pseudo hors ligne (serveurs en offline-mode).
+    pub fn connect(&self, address: String, offline_name: Option<String>) {
+        let st = self.state.clone();
+        let path = self.auth_path();
+        if let Some(c) = st.lock().client.take() {
+            c.disconnect();
+        }
+        self.rt.spawn(async move {
+            let account = match offline_name {
+                Some(n) => Account::offline(&n),
+                None => match microsoft_account(&path).await {
+                    Ok(a) => a,
+                    Err(e) => {
+                        st.lock().status = format!("Compte Microsoft : {e}");
+                        return;
+                    }
+                },
+            };
+            st.lock().status = format!("Connexion à {address}…");
+            let (client, mut rx) = match Client::join(account, address.as_str()).await {
+                Ok(v) => v,
+                Err(e) => {
+                    st.lock().status = format!("Adresse invalide : {e}");
+                    return;
+                }
+            };
+            {
+                let mut s = st.lock();
+                s.client = Some(client.clone());
+                s.world_reset = true;
+            }
+            while let Some(ev) = rx.recv().await {
+                handle_event(&st, ev);
+            }
+            let mut s = st.lock();
+            s.connected = false;
+            s.client = None;
+        });
+    }
+
+    pub fn disconnect(&self) {
+        let mut s = self.state.lock();
+        if let Some(c) = s.client.take() {
+            c.disconnect();
+        }
+        s.connected = false;
+        s.world_reset = true;
+    }
+}
+
+async fn microsoft_account(path: &PathBuf) -> anyhow::Result<Account> {
+    let raw = std::fs::read(path).map_err(|_| anyhow::anyhow!("pas encore connecté (bouton Compte Microsoft)"))?;
+    let mut cache: AuthCache = serde_json::from_slice(&raw)?;
+    let http = reqwest::Client::new();
+    let tok: ExpiringValue<AccessTokenResponse> =
+        azalea::auth::refresh_ms_auth_token(&http, &cache.refresh_token, None, None).await?;
+    cache.refresh_token = tok.data.refresh_token.clone();
+    let _ = std::fs::write(path, serde_json::to_vec(&cache)?);
+    Ok(Account::with_microsoft_access_token(tok).await?)
+}
+
+fn push_chat(s: &mut NetState, line: String) {
+    log::info!("[chat] {line}");
+    s.chat.push_back(line);
+    while s.chat.len() > 100 {
+        s.chat.pop_front();
+    }
+}
+
+fn handle_event(st: &Shared, ev: Event) {
+    let mut s = st.lock();
+    match ev {
+        Event::Login => {
+            s.status = "Connecté".into();
+        }
+        Event::Spawn => {
+            s.connected = true;
+            s.status.clear();
+        }
+        Event::Chat(m) => push_chat(&mut s, m.message().to_string()),
+        Event::ReceiveChunk(p) => s.chunks_loaded.push([p.x, p.z]),
+        Event::Disconnect(reason) => {
+            let r = reason.map(|r| r.to_string()).unwrap_or_default();
+            s.status = format!("Déconnecté : {r}");
+            s.connected = false;
+            push_chat(&mut s, format!("Déconnecté : {r}"));
+        }
+        Event::ConnectionFailed(e) => {
+            s.status = format!("Connexion impossible : {e}");
+            s.connected = false;
+        }
+        Event::Death(_) => push_chat(&mut s, "Vous êtes mort, réapparition…".into()),
+        Event::Packet(p) => match &*p {
+            ClientboundGamePacket::BlockUpdate(b) => {
+                let (x, y, z) = (b.pos.x, b.pos.y, b.pos.z);
+                mark_block(&mut s, x, y, z);
+            }
+            ClientboundGamePacket::SectionBlocksUpdate(b) => {
+                let sp = &b.section_pos;
+                for dx in -1..=1 {
+                    for dy in -1..=1 {
+                        for dz in -1..=1 {
+                            s.dirty_blocks.push([sp.x + dx, sp.y + dy, sp.z + dz]);
+                        }
+                    }
+                }
+            }
+            ClientboundGamePacket::ForgetLevelChunk(f) => s.chunks_unloaded.push([f.pos.x, f.pos.z]),
+            ClientboundGamePacket::Respawn(_) | ClientboundGamePacket::Login(_) => s.world_reset = true,
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+fn mark_block(s: &mut NetState, x: i32, y: i32, z: i32) {
+    let (sx, sy, sz) = (x.div_euclid(16), y.div_euclid(16), z.div_euclid(16));
+    s.dirty_blocks.push([sx, sy, sz]);
+    let (lx, ly, lz) = (x.rem_euclid(16), y.rem_euclid(16), z.rem_euclid(16));
+    if lx == 0 { s.dirty_blocks.push([sx - 1, sy, sz]) }
+    if lx == 15 { s.dirty_blocks.push([sx + 1, sy, sz]) }
+    if ly == 0 { s.dirty_blocks.push([sx, sy - 1, sz]) }
+    if ly == 15 { s.dirty_blocks.push([sx, sy + 1, sz]) }
+    if lz == 0 { s.dirty_blocks.push([sx, sy, sz - 1]) }
+    if lz == 15 { s.dirty_blocks.push([sx, sy, sz + 1]) }
+}

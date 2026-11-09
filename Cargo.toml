@@ -1,0 +1,67 @@
+[package]
+name = "rustcraft"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "rustcraft"
+path = "src/main.rs"
+
+[dependencies]
+azalea = { git = "https://github.com/azalea-rs/azalea", default-features = false, features = ["online-mode", "packet-event"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+wgpu = "25"
+winit = { version = "0.30", features = ["android-native-activity"] }
+bytemuck = { version = "1", features = ["derive"] }
+glam = "0.30"
+image = { version = "0.25", default-features = false, features = ["png"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1_smol = "1"
+log = "0.4"
+pollster = "0.4"
+parking_lot = "0.12"
+anyhow = "1"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+env_logger = "0.11"
+
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger = "0.15"
+
+[profile.dev]
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+
+[package.metadata.android]
+package = "fr.multiverse.rustcraft"
+apk_name = "rustcraft"
+build_targets = ["aarch64-linux-android"]
+
+[package.metadata.android.sdk]
+min_sdk_version = 26
+target_sdk_version = 34
+
+[package.metadata.android.application]
+label = "Rustcraft"
+theme = "@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen"
+
+[package.metadata.android.application.activity]
+orientation = "sensorLandscape"
+config_changes = "orientation|screenSize|screenLayout|keyboardHidden|keyboard|navigation|uiMode"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.INTERNET"

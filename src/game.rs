@@ -1,0 +1,888 @@
+//! État du jeu, indépendant de la fenêtre : écrans, contrôles, caméra,
+//! file de maillage.
+
+use crate::assets::{self, Resources};
+use crate::atlas::Atlas;
+use crate::mesh::{mesh_section, BlockRegistry, MeshData, Neighborhood};
+use crate::models::{self, ModelBaker};
+use crate::net::Net;
+use crate::render::{Camera, Renderer};
+use crate::ui::{self, Rect, Ui, UiAtlas};
+use azalea::block::BlockState;
+use azalea::{SprintDirection, WalkDirection};
+use glam::Vec3;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::time::Instant;
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Config {
+    pub address: String,
+    pub offline_name: String,
+    pub render_distance: i32,
+    pub sensitivity: f32,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config { address: "localhost".into(), offline_name: "Ana".into(), render_distance: 8, sensitivity: 0.25 }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Screen {
+    Loading,
+    Menu,
+    Game,
+    Chat,
+    Pause,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Field {
+    Address,
+    Offline,
+    Chat,
+}
+
+pub struct Loaded {
+    pub reg: Arc<BlockRegistry>,
+    pub ui: UiAtlas,
+}
+
+/// Rôle d'un doigt posé sur l'écran.
+#[derive(Clone, Debug)]
+enum Touch {
+    Look { start: Instant, sx: f32, sy: f32, lx: f32, ly: f32, moved: bool, mining: bool },
+    Dpad,
+    Button(String),
+    Ignore,
+}
+
+#[derive(Default)]
+pub struct Keys {
+    pub forward: bool,
+    pub back: bool,
+    pub left: bool,
+    pub right: bool,
+    pub jump: bool,
+    pub sneak: bool,
+    pub sprint: bool,
+    pub mine: bool,
+}
+
+type MeshJob = ([i32; 3], Arc<parking_lot::RwLock<azalea::world::World>>, Vec3);
+
+pub struct Game {
+    pub data: PathBuf,
+    pub cfg: Config,
+    pub net: Net,
+    pub screen: Screen,
+    pub loading: Arc<Mutex<String>>,
+    loaded_rx: mpsc::Receiver<anyhow::Result<Loaded>>,
+    pub loaded: Option<Loaded>,
+    ui_uploaded: bool,
+    // Saisie
+    focus: Option<Field>,
+    shift: bool,
+    chat_text: String,
+    pub touch_mode: bool,
+    touches: HashMap<u64, Touch>,
+    dpad: (f32, f32),
+    pub keys: Keys,
+    zones: Vec<(String, Rect)>,
+    pub yaw: f32,
+    pub pitch: f32,
+    slot: u8,
+    // Monde
+    anchor: Option<Vec3>,
+    pending: HashSet<[i32; 3]>,
+    in_flight: HashSet<[i32; 3]>,
+    job_tx: mpsc::Sender<MeshJob>,
+    done_rx: mpsc::Receiver<([i32; 3], Option<MeshData>)>,
+    pos_prev: Vec3,
+    pos_cur: Vec3,
+    pos_time: Instant,
+    last_frame: Instant,
+    fps: f32,
+    sent_dir: (f32, f32),
+    last_walk: (WalkDirection, bool),
+    pub status_override: Option<String>,
+    reg_slot: Arc<Mutex<Option<Arc<BlockRegistry>>>>,
+}
+
+impl Game {
+    pub fn new(data: PathBuf) -> Game {
+        std::fs::create_dir_all(data.join("resourcepacks")).ok();
+        let cfg: Config = std::fs::read(data.join("config.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let net = Net::new(data.clone());
+        let loading = Arc::new(Mutex::new("Préparation…".to_string()));
+        let (tx, loaded_rx) = mpsc::channel();
+        {
+            let data = data.clone();
+            let loading = loading.clone();
+            let handle = net.rt.handle().clone();
+            std::thread::spawn(move || {
+                let r = load_assets(&data, &loading, &handle);
+                if let Err(e) = &r {
+                    *loading.lock() = format!("Erreur : {e:#}");
+                }
+                let _ = tx.send(r);
+            });
+        }
+        // Fils de maillage.
+        let (job_tx, job_rx) = mpsc::channel::<MeshJob>();
+        let (done_tx, done_rx) = mpsc::channel();
+        let job_rx = Arc::new(Mutex::new(job_rx));
+        let reg_slot: Arc<Mutex<Option<Arc<BlockRegistry>>>> = Arc::new(Mutex::new(None));
+        let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).saturating_sub(2).clamp(1, 4);
+        for _ in 0..workers {
+            let rx = job_rx.clone();
+            let tx = done_tx.clone();
+            let reg_slot = reg_slot.clone();
+            std::thread::spawn(move || loop {
+                let job = { rx.lock().recv() };
+                let Ok((key, world, anchor)) = job else { break };
+                let reg = reg_slot.lock().clone();
+                let Some(reg) = reg else {
+                    let _ = tx.send((key, None));
+                    continue;
+                };
+                let nb = {
+                    let w = world.read();
+                    Neighborhood::gather(&w, key[0], key[1], key[2])
+                };
+                let origin = Vec3::new(key[0] as f32, key[1] as f32, key[2] as f32) * 16.0 - anchor;
+                let mesh = nb.map(|nb| mesh_section(&reg, &nb, origin)).unwrap_or_default();
+                if tx.send((key, Some(mesh))).is_err() {
+                    break;
+                }
+            });
+        }
+        let now = Instant::now();
+        let g = Game {
+            data,
+            cfg,
+            net,
+            screen: Screen::Loading,
+            loading,
+            loaded_rx,
+            loaded: None,
+            ui_uploaded: false,
+            focus: None,
+            shift: false,
+            chat_text: String::new(),
+            touch_mode: cfg!(target_os = "android"),
+            touches: HashMap::new(),
+            dpad: (0.0, 0.0),
+            keys: Keys::default(),
+            zones: Vec::new(),
+            yaw: 0.0,
+            pitch: 0.0,
+            slot: 0,
+            anchor: None,
+            pending: HashSet::new(),
+            in_flight: HashSet::new(),
+            job_tx,
+            done_rx,
+            pos_prev: Vec3::ZERO,
+            pos_cur: Vec3::ZERO,
+            pos_time: now,
+            last_frame: now,
+            fps: 0.0,
+            sent_dir: (f32::NAN, f32::NAN),
+            last_walk: (WalkDirection::None, false),
+            status_override: None,
+            reg_slot,
+        };
+        g
+    }
+
+    pub fn save_config(&self) {
+        let _ = std::fs::write(self.data.join("config.json"), serde_json::to_vec_pretty(&self.cfg).unwrap_or_default());
+    }
+
+    pub fn connect(&mut self, offline: bool) {
+        self.save_config();
+        let name = offline.then(|| self.cfg.offline_name.clone());
+        self.net.connect(self.cfg.address.clone(), name);
+        self.anchor = None;
+        self.screen = Screen::Game;
+        self.focus = None;
+    }
+
+    fn client(&self) -> Option<azalea::Client> {
+        self.net.state.lock().client.clone()
+    }
+
+    // ------------------------------------------------------------------
+    // Monde et maillage
+    // ------------------------------------------------------------------
+
+    fn world_bounds(world: &azalea::world::World) -> (i32, i32) {
+        let min = world.chunks.min_y().div_euclid(16);
+        let max = (world.chunks.min_y() + world.chunks.height() as i32).div_euclid(16);
+        (min, max)
+    }
+
+    fn update_world(&mut self, r: &mut Renderer) {
+        // Ressources chargées ?
+        if self.loaded.is_none() {
+            if let Ok(res) = self.loaded_rx.try_recv() {
+                if let Ok(l) = res {
+                    r.set_atlas(&l.reg.atlas.image);
+                    *self.reg_slot.lock() = Some(l.reg.clone());
+                    self.loaded = Some(l);
+                    if self.screen == Screen::Loading {
+                        self.screen = Screen::Menu;
+                    }
+                }
+            }
+        }
+        if let Some(l) = &self.loaded {
+            if !self.ui_uploaded {
+                r.set_ui_atlas(&l.ui.image);
+                self.ui_uploaded = true;
+            }
+        }
+
+        let client = self.client();
+        let (reset, loaded, unloaded, dirty) = {
+            let mut s = self.net.state.lock();
+            (
+                std::mem::take(&mut s.world_reset),
+                std::mem::take(&mut s.chunks_loaded),
+                std::mem::take(&mut s.chunks_unloaded),
+                std::mem::take(&mut s.dirty_blocks),
+            )
+        };
+        if reset {
+            r.clear_sections();
+            self.pending.clear();
+            self.anchor = None;
+        }
+        let Some(client) = client else { return };
+        let Ok(world) = client.world() else { return };
+
+        // Position du joueur, interpolée entre deux ticks.
+        if let Ok(p) = client.entity().eye_position() {
+            let p = Vec3::new(p.x as f32, p.y as f32, p.z as f32);
+            if p != self.pos_cur {
+                self.pos_prev = self.pos_cur;
+                self.pos_cur = p;
+                self.pos_time = Instant::now();
+                if self.pos_prev == Vec3::ZERO || self.pos_prev.distance(p) > 8.0 {
+                    self.pos_prev = p;
+                }
+            }
+            if self.anchor.is_none() {
+                self.anchor = Some(Vec3::new((p.x / 16.0).floor() * 16.0, 0.0, (p.z / 16.0).floor() * 16.0));
+                r.clear_sections();
+                // Tout ce qui est déjà chargé est à mailler.
+                let w = world.read();
+                let (ymin, ymax) = Self::world_bounds(&w);
+                for c in w.chunks.chunks().iter() {
+                    for y in ymin..ymax {
+                        self.pending.insert([c.x, y, c.z]);
+                    }
+                }
+            }
+        }
+        let Some(anchor) = self.anchor else { return };
+        let (ymin, ymax) = Self::world_bounds(&world.read());
+        for [cx, cz] in loaded {
+            for y in ymin..ymax {
+                self.pending.insert([cx, y, cz]);
+                // les voisins déjà maillés ont une bordure à refaire
+                for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    self.pending.insert([cx + dx, y, cz + dz]);
+                }
+            }
+        }
+        for [cx, cz] in unloaded {
+            r.remove_column(cx, cz);
+            self.pending.retain(|k| !(k[0] == cx && k[2] == cz));
+        }
+        for d in dirty {
+            self.pending.insert(d);
+        }
+
+        // Résultats prêts.
+        let mut uploads = 0;
+        while let Ok((key, mesh)) = self.done_rx.try_recv() {
+            self.in_flight.remove(&key);
+            if let Some(m) = mesh {
+                r.upload_section(key, m);
+            }
+            uploads += 1;
+            if uploads > 64 {
+                break;
+            }
+        }
+        // Nouveaux travaux, les plus proches d'abord.
+        let max_in_flight = 12;
+        if self.in_flight.len() < max_in_flight && !self.pending.is_empty() {
+            let pc = [(self.pos_cur.x / 16.0).floor() as i32, (self.pos_cur.y / 16.0).floor() as i32, (self.pos_cur.z / 16.0).floor() as i32];
+            let rd = self.cfg.render_distance + 1;
+            let mut keys: Vec<[i32; 3]> = self.pending.iter().copied().collect();
+            keys.retain(|k| (k[0] - pc[0]).abs() <= rd && (k[2] - pc[2]).abs() <= rd);
+            keys.sort_by_key(|k| (k[0] - pc[0]).pow(2) + (k[2] - pc[2]).pow(2) + (k[1] - pc[1]).pow(2));
+            for k in keys.into_iter().take(max_in_flight - self.in_flight.len()) {
+                if self.in_flight.contains(&k) {
+                    continue;
+                }
+                self.pending.remove(&k);
+                self.in_flight.insert(k);
+                let _ = self.job_tx.send((k, world.clone(), anchor));
+            }
+        }
+    }
+
+    /// Mode test : attend que toutes les sections en file soient maillées.
+    pub fn flush_meshes(&mut self, r: &mut Renderer, timeout_s: f32) {
+        let t0 = Instant::now();
+        loop {
+            self.update_world(r);
+            if (self.pending.is_empty() && self.in_flight.is_empty()) || t0.elapsed().as_secs_f32() > timeout_s {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Commandes envoyées au client
+    // ------------------------------------------------------------------
+
+    fn apply_controls(&mut self) {
+        let Some(c) = self.client() else { return };
+        if self.screen != Screen::Game {
+            if self.last_walk.0 != WalkDirection::None {
+                c.walk(WalkDirection::None);
+                self.last_walk = (WalkDirection::None, false);
+            }
+            return;
+        }
+        let k = &self.keys;
+        let mut f = (k.forward as i32 - k.back as i32) as f32;
+        let mut s = (k.right as i32 - k.left as i32) as f32;
+        if self.dpad != (0.0, 0.0) {
+            f = -self.dpad.1;
+            s = self.dpad.0;
+        }
+        let fw = f > 0.3;
+        let bw = f < -0.3;
+        let rt = s > 0.3;
+        let lf = s < -0.3;
+        let dir = match (fw, bw, lf, rt) {
+            (true, _, true, _) => WalkDirection::ForwardLeft,
+            (true, _, _, true) => WalkDirection::ForwardRight,
+            (true, _, _, _) => WalkDirection::Forward,
+            (_, true, true, _) => WalkDirection::BackwardLeft,
+            (_, true, _, true) => WalkDirection::BackwardRight,
+            (_, true, _, _) => WalkDirection::Backward,
+            (_, _, true, _) => WalkDirection::Left,
+            (_, _, _, true) => WalkDirection::Right,
+            _ => WalkDirection::None,
+        };
+        let sprint = self.keys.sprint && fw;
+        if (dir, sprint) != self.last_walk {
+            if sprint {
+                let sd = match dir {
+                    WalkDirection::ForwardLeft => SprintDirection::ForwardLeft,
+                    WalkDirection::ForwardRight => SprintDirection::ForwardRight,
+                    _ => SprintDirection::Forward,
+                };
+                c.sprint(sd);
+            } else {
+                c.walk(dir);
+            }
+            self.last_walk = (dir, sprint);
+        }
+        let _ = c.set_jumping(self.keys.jump);
+        let _ = c.set_crouching(self.keys.sneak);
+        if (self.yaw, self.pitch) != self.sent_dir {
+            let _ = c.set_direction(self.yaw, self.pitch);
+            self.sent_dir = (self.yaw, self.pitch);
+        }
+        let mining = self.keys.mine || self.touches.values().any(|t| matches!(t, Touch::Look { mining: true, .. }));
+        if mining != c.is_mining() {
+            c.left_click_mine(mining);
+        }
+    }
+
+    fn use_item(&self) {
+        if let Some(c) = self.client() {
+            c.start_use_item();
+        }
+    }
+
+    pub fn select_slot(&mut self, slot: u8) {
+        self.slot = slot.min(8);
+        if let Some(c) = self.client() {
+            c.set_selected_hotbar_slot(self.slot);
+        }
+    }
+
+    pub fn scroll_slot(&mut self, delta: i32) {
+        let s = (self.slot as i32 - delta).rem_euclid(9) as u8;
+        self.select_slot(s);
+    }
+
+    pub fn look(&mut self, dx: f32, dy: f32) {
+        if self.screen != Screen::Game {
+            return;
+        }
+        self.yaw = (self.yaw + dx * self.cfg.sensitivity).rem_euclid(360.0);
+        self.pitch = (self.pitch + dy * self.cfg.sensitivity).clamp(-90.0, 90.0);
+    }
+
+    // ------------------------------------------------------------------
+    // Saisie
+    // ------------------------------------------------------------------
+
+    fn zone_at(&self, x: f32, y: f32) -> Option<String> {
+        self.zones.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(id, _)| id.clone())
+    }
+
+    pub fn touch_start(&mut self, id: u64, x: f32, y: f32, w: f32) {
+        self.touch_mode = true;
+        let role = match self.zone_at(x, y) {
+            Some(z) if z == "dpad" => {
+                self.update_dpad(x, y);
+                Touch::Dpad
+            }
+            Some(z) => {
+                self.press(&z, true);
+                Touch::Button(z)
+            }
+            None if self.screen == Screen::Game && x > w * 0.35 => {
+                Touch::Look { start: Instant::now(), sx: x, sy: y, lx: x, ly: y, moved: false, mining: false }
+            }
+            None => {
+                if self.focus.is_some() && self.screen == Screen::Menu {
+                    self.focus = None;
+                }
+                Touch::Ignore
+            }
+        };
+        self.touches.insert(id, role);
+    }
+
+    pub fn touch_move(&mut self, id: u64, x: f32, y: f32) {
+        let Some(t) = self.touches.get(&id).cloned() else { return };
+        match t {
+            Touch::Look { start, sx, sy, lx, ly, mut moved, mining } => {
+                if (x - sx).abs() + (y - sy).abs() > 18.0 {
+                    moved = true;
+                }
+                self.look((x - lx) * 0.6, (y - ly) * 0.6);
+                self.touches.insert(id, Touch::Look { start, sx, sy, lx: x, ly: y, moved, mining });
+            }
+            Touch::Dpad => self.update_dpad(x, y),
+            _ => {}
+        }
+    }
+
+    pub fn touch_end(&mut self, id: u64) {
+        match self.touches.remove(&id) {
+            Some(Touch::Look { start, moved, mining, .. }) => {
+                if !moved && !mining && start.elapsed().as_millis() < 300 {
+                    self.use_item();
+                }
+            }
+            Some(Touch::Dpad) => self.dpad = (0.0, 0.0),
+            Some(Touch::Button(z)) => self.press(&z, false),
+            _ => {}
+        }
+    }
+
+    fn update_dpad(&mut self, x: f32, y: f32) {
+        if let Some((_, r)) = self.zones.iter().find(|(id, _)| id == "dpad") {
+            let (cx, cy) = r.center();
+            let dx = ((x - cx) / (r.w / 2.0)).clamp(-1.0, 1.0);
+            let dy = ((y - cy) / (r.h / 2.0)).clamp(-1.0, 1.0);
+            self.dpad = (dx, dy);
+        }
+    }
+
+    /// Mise à jour des appuis longs (minage tactile façon Bedrock).
+    fn update_touches(&mut self) {
+        for t in self.touches.values_mut() {
+            if let Touch::Look { start, moved, mining, .. } = t {
+                if !*moved && !*mining && start.elapsed().as_millis() >= 300 {
+                    *mining = true;
+                }
+            }
+        }
+    }
+
+    /// Bouton (tactile ou souris) appuyé / relâché.
+    pub fn press(&mut self, id: &str, down: bool) {
+        match id {
+            "jump" => self.keys.jump = down,
+            "sneak" if down => self.keys.sneak = !self.keys.sneak,
+            "sprint" if down => self.keys.sprint = !self.keys.sprint,
+            "chat" if down => self.open_chat(),
+            "pause" if down => self.screen = Screen::Pause,
+            _ if !down => {}
+            s if s.starts_with("slot:") => {
+                if let Ok(n) = s[5..].parse() {
+                    self.select_slot(n)
+                }
+            }
+            s if s.starts_with("key:") => self.virtual_key(&s[4..]),
+            "field:address" => self.focus = Some(Field::Address),
+            "field:offline" => self.focus = Some(Field::Offline),
+            "ms" => {
+                if self.net.state.lock().ms_logged.is_some() {
+                    self.net.logout();
+                } else {
+                    self.net.microsoft_login();
+                }
+            }
+            "join_ms" => self.connect(false),
+            "join_offline" => self.connect(true),
+            "resume" => self.screen = Screen::Game,
+            "disconnect" => {
+                self.net.disconnect();
+                self.screen = Screen::Menu;
+            }
+            "rd_minus" => self.cfg.render_distance = (self.cfg.render_distance - 2).max(2),
+            "rd_plus" => self.cfg.render_distance = (self.cfg.render_distance + 2).min(24),
+            "send" => self.send_chat(),
+            "close_chat" => {
+                self.screen = Screen::Game;
+                self.focus = None;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn open_chat(&mut self) {
+        if self.screen == Screen::Game {
+            self.screen = Screen::Chat;
+            self.focus = Some(Field::Chat);
+            self.chat_text.clear();
+        }
+    }
+
+    fn send_chat(&mut self) {
+        let t = std::mem::take(&mut self.chat_text);
+        if !t.trim().is_empty() {
+            if let Some(c) = self.client() {
+                c.chat(t);
+            }
+        }
+        self.screen = Screen::Game;
+        self.focus = None;
+    }
+
+    fn field_mut(&mut self) -> Option<&mut String> {
+        match self.focus? {
+            Field::Address => Some(&mut self.cfg.address),
+            Field::Offline => Some(&mut self.cfg.offline_name),
+            Field::Chat => Some(&mut self.chat_text),
+        }
+    }
+
+    fn virtual_key(&mut self, k: &str) {
+        match k {
+            "MAJ" => self.shift = !self.shift,
+            "<-" => self.backspace(),
+            "OK" => self.enter(),
+            "SPACE" => self.type_text(" "),
+            k => {
+                let t = if self.shift { k.to_uppercase() } else { k.to_string() };
+                self.type_text(&t);
+                self.shift = false;
+            }
+        }
+    }
+
+    pub fn type_text(&mut self, t: &str) {
+        if let Some(f) = self.field_mut() {
+            for c in t.chars().filter(|c| !c.is_control()) {
+                if f.chars().count() < 256 {
+                    f.push(c);
+                }
+            }
+        }
+    }
+
+    pub fn backspace(&mut self) {
+        if let Some(f) = self.field_mut() {
+            f.pop();
+        }
+    }
+
+    pub fn enter(&mut self) {
+        match self.focus {
+            Some(Field::Chat) => self.send_chat(),
+            Some(_) => {
+                self.focus = None;
+                self.save_config();
+            }
+            None => {}
+        }
+    }
+
+    pub fn escape(&mut self) {
+        match self.screen {
+            Screen::Game => self.screen = Screen::Pause,
+            Screen::Pause => self.screen = Screen::Game,
+            Screen::Chat => {
+                self.screen = Screen::Game;
+                self.focus = None;
+            }
+            _ => self.focus = None,
+        }
+    }
+
+    pub fn typing(&self) -> bool {
+        self.focus.is_some()
+    }
+
+    pub fn mouse_click(&mut self, x: f32, y: f32, left: bool, down: bool) {
+        if self.screen == Screen::Game && self.zone_at(x, y).is_none() || self.screen == Screen::Game && !self.touch_mode {
+            if left {
+                self.keys.mine = down;
+            } else if down {
+                self.use_item();
+            }
+            return;
+        }
+        if let Some(z) = self.zone_at(x, y) {
+            self.press(&z, down);
+        } else if down && self.screen == Screen::Menu {
+            self.focus = None;
+        }
+    }
+
+    pub fn wants_cursor_grab(&self) -> bool {
+        self.screen == Screen::Game && !self.touch_mode
+    }
+
+    // ------------------------------------------------------------------
+    // Image
+    // ------------------------------------------------------------------
+
+    /// Prépare et dessine une image ; renvoie la capture en mode hors écran.
+    pub fn frame(&mut self, r: &mut Renderer) -> Option<image::RgbaImage> {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_frame).as_secs_f32();
+        self.last_frame = now;
+        if dt > 0.0 {
+            self.fps = self.fps * 0.95 + (1.0 / dt) * 0.05;
+        }
+        self.update_world(r);
+        self.update_touches();
+        self.apply_controls();
+
+        let t = (self.pos_time.elapsed().as_secs_f32() / 0.05).min(1.0);
+        let eye = self.pos_prev.lerp(self.pos_cur, t);
+        let cam = Camera { eye, yaw: self.yaw, pitch: self.pitch, fov_deg: 70.0, far: (self.cfg.render_distance as f32 + 1.0) * 16.0 };
+        let sky = [0.47, 0.65, 1.0];
+
+        let (w, h) = (r.size.0 as f32, r.size.1 as f32);
+        let Some(loaded) = &self.loaded else {
+            // Pas encore d'atlas d'interface : écran uni.
+            let msg = self.loading.lock().clone();
+            log::info!("{msg}");
+            return r.render(&cam, Vec3::ZERO, [0.1, 0.1, 0.12], (&[], &[]));
+        };
+        let mut ui = Ui::new(&loaded.ui, w, h);
+        let in_world = matches!(self.screen, Screen::Game | Screen::Chat | Screen::Pause) && self.anchor.is_some();
+        match self.screen {
+            Screen::Loading => {
+                ui.tiled("dirt", Rect::new(0.0, 0.0, w, h), 32.0 * ui.scale, 0x404040FF);
+                let msg = self.loading.lock().clone();
+                ui.text_centered(&msg, w / 2.0, h / 2.0, 8.0 * ui.scale, 0xFFFFFFFF);
+            }
+            Screen::Menu => self.draw_menu(&mut ui),
+            Screen::Game | Screen::Chat | Screen::Pause => self.draw_hud(&mut ui, in_world),
+        }
+        if self.screen == Screen::Pause {
+            let s = ui.scale;
+            ui.fill(Rect::new(0.0, 0.0, w, h), 0x00000090);
+            ui.text_centered("Menu du jeu", w / 2.0, h * 0.2, 8.0 * s, 0xFFFFFFFF);
+            let bw = 200.0 * s;
+            let bh = 20.0 * s;
+            ui.button("resume", "Reprendre la partie", Rect::new(w / 2.0 - bw / 2.0, h * 0.35, bw, bh), false);
+            ui.button("rd_minus", "-", Rect::new(w / 2.0 - bw / 2.0, h * 0.35 + bh * 1.4, bh, bh), false);
+            let rd = format!("Distance d'affichage : {}", self.cfg.render_distance);
+            ui.text_centered(&rd, w / 2.0, h * 0.35 + bh * 1.4 + 6.0 * s, 8.0 * s, 0xFFFFFFFF);
+            ui.button("rd_plus", "+", Rect::new(w / 2.0 + bw / 2.0 - bh, h * 0.35 + bh * 1.4, bh, bh), false);
+            ui.button("disconnect", "Se déconnecter", Rect::new(w / 2.0 - bw / 2.0, h * 0.35 + bh * 2.8, bw, bh), false);
+        }
+        if self.focus.is_some() && self.touch_mode {
+            ui::draw_keyboard(&mut ui, self.shift);
+        }
+        self.zones = std::mem::take(&mut ui.zones);
+        let anchor = if in_world { self.anchor.unwrap_or(Vec3::ZERO) } else { Vec3::ZERO };
+        if !in_world {
+            r.clear_sections();
+        }
+        let verts = std::mem::take(&mut ui.verts);
+        let idx = std::mem::take(&mut ui.idx);
+        r.render(&cam, anchor, sky, (&verts, &idx))
+    }
+
+    fn draw_field(&self, ui: &mut Ui, id: &str, label: &str, value: &str, r: Rect, focused: bool) {
+        let s = ui.scale;
+        ui.text(label, r.x, r.y - 11.0 * s, 8.0 * s, 0xA0A0A0FF, true);
+        ui.fill(r, if focused { 0xFFFFFFFF } else { 0xA0A0A0FF });
+        ui.fill(Rect::new(r.x + s, r.y + s, r.w - 2.0 * s, r.h - 2.0 * s), 0x000000FF);
+        let caret = if focused { "_" } else { "" };
+        ui.text(&format!("{value}{caret}"), r.x + 4.0 * s, r.y + (r.h - 8.0 * s) / 2.0, 8.0 * s, 0xE0E0E0FF, true);
+        ui.zone(id, r);
+    }
+
+    fn draw_menu(&self, ui: &mut Ui) {
+        let (w, h, s) = (ui.width, ui.height, ui.scale);
+        ui.tiled("dirt", Rect::new(0.0, 0.0, w, h), 32.0 * s, 0x404040FF);
+        let top = if self.focus.is_some() && self.touch_mode { h * 0.04 } else { h * 0.12 };
+        ui.text_centered("RUSTCRAFT", w / 2.0, top, 16.0 * s, 0xFFFFFFFF);
+        ui.text_centered(&format!("Client Java {} en Rust", assets::MC_VERSION), w / 2.0, top + 20.0 * s, 8.0 * s, 0xFFFF55FF);
+        let fw = 220.0 * s;
+        let fh = 20.0 * s;
+        let x = w / 2.0 - fw / 2.0;
+        let mut y = top + 52.0 * s;
+        self.draw_field(ui, "field:address", "Adresse du serveur", &self.cfg.address, Rect::new(x, y, fw, fh), self.focus == Some(Field::Address));
+        y += fh + 16.0 * s;
+        self.draw_field(ui, "field:offline", "Pseudo (serveurs hors ligne)", &self.cfg.offline_name, Rect::new(x, y, fw, fh), self.focus == Some(Field::Offline));
+        y += fh + 8.0 * s;
+        let st = self.net.state.lock();
+        let ms_label = match &st.ms_logged {
+            Some(n) => format!("Compte : {n} (se déconnecter)"),
+            None => "Se connecter avec Microsoft".to_string(),
+        };
+        let logged = st.ms_logged.is_some();
+        let code = st.ms_code.clone();
+        let status = st.status.clone();
+        drop(st);
+        let half = (fw - 4.0 * s) / 2.0;
+        ui.button("join_ms", "Rejoindre (Microsoft)", Rect::new(x, y, half, fh), logged);
+        ui.button("join_offline", "Rejoindre (hors ligne)", Rect::new(x + half + 4.0 * s, y, half, fh), false);
+        y += fh + 4.0 * s;
+        ui.button("ms", &ms_label, Rect::new(x, y, fw, fh), false);
+        y += fh + 8.0 * s;
+        if let Some((url, code)) = code {
+            ui.fill(Rect::new(x - 10.0 * s, y - 2.0 * s, fw + 20.0 * s, 34.0 * s), 0x000000C0);
+            ui.text_centered(&format!("Va sur {url}"), w / 2.0, y + 2.0 * s, 8.0 * s, 0xFFFFFFFF);
+            ui.text_centered(&format!("Code : {code}"), w / 2.0, y + 14.0 * s, 12.0 * s, 0x55FF55FF);
+            y += 36.0 * s;
+        }
+        if !status.is_empty() {
+            ui.text_centered(&status, w / 2.0, y, 8.0 * s, 0xFFFF55FF);
+        }
+        let ver = format!("Rustcraft {}  ·  usage privé", env!("CARGO_PKG_VERSION"));
+        ui.text(&ver, 2.0 * s, h - 10.0 * s, 8.0 * s, 0xFFFFFF90, true);
+    }
+
+    fn draw_hud(&mut self, ui: &mut Ui, in_world: bool) {
+        let (w, h, s) = (ui.width, ui.height, ui.scale);
+        if !in_world {
+            ui.tiled("dirt", Rect::new(0.0, 0.0, w, h), 32.0 * s, 0x404040FF);
+            let status = self.net.state.lock().status.clone();
+            let msg = if status.is_empty() { "Chargement du terrain…".to_string() } else { status };
+            ui.text_centered(&msg, w / 2.0, h / 2.0 - 10.0 * s, 8.0 * s, 0xFFFFFFFF);
+            ui.button("disconnect", "Annuler", Rect::new(w / 2.0 - 50.0 * s, h / 2.0 + 10.0 * s, 100.0 * s, 20.0 * s), false);
+            return;
+        }
+        // Viseur
+        let c = 15.0 * s;
+        if !ui.sprite("hud/crosshair", Rect::new(w / 2.0 - c / 2.0, h / 2.0 - c / 2.0, c, c), 0xFFFFFFFF) {
+            ui.fill(Rect::new(w / 2.0 - s / 2.0, h / 2.0 - 5.0 * s, s, 10.0 * s), 0xFFFFFFC0);
+            ui.fill(Rect::new(w / 2.0 - 5.0 * s, h / 2.0 - s / 2.0, 10.0 * s, s), 0xFFFFFFC0);
+        }
+        // Hotbar
+        let hb = Rect::new(w / 2.0 - 91.0 * s, h - 22.0 * s, 182.0 * s, 22.0 * s);
+        ui.sprite("hud/hotbar", hb, 0xFFFFFFFF);
+        let sel = Rect::new(hb.x - s + self.slot as f32 * 20.0 * s, hb.y - s, 24.0 * s, 23.0 * s);
+        ui.sprite("hud/hotbar_selection", sel, 0xFFFFFFFF);
+        for i in 0..9 {
+            ui.zone(&format!("slot:{i}"), Rect::new(hb.x + i as f32 * 20.0 * s, hb.y, 20.0 * s, 22.0 * s));
+        }
+        // Chat (les 10 dernières lignes)
+        let chat: Vec<String> = self.net.state.lock().chat.iter().rev().take(10).cloned().collect();
+        let line = 9.0 * s;
+        let mut y = h - 40.0 * s;
+        for l in &chat {
+            let tw = ui.text_width(l, 8.0 * s);
+            ui.fill(Rect::new(2.0 * s, y - s, tw + 4.0 * s, line), 0x00000070);
+            ui.text(l, 4.0 * s, y, 8.0 * s, 0xFFFFFFFF, true);
+            y -= line;
+        }
+        if self.screen == Screen::Chat {
+            let r = Rect::new(2.0 * s, h - 36.0 * s, w - 4.0 * s, 12.0 * s);
+            ui.fill(r, 0x000000A0);
+            ui.text(&format!("{}_", self.chat_text), r.x + 2.0 * s, r.y + 2.0 * s, 8.0 * s, 0xFFFFFFFF, true);
+            if self.touch_mode {
+                ui.touch_button("send", "Envoyer", Rect::new(w - 70.0 * s, 4.0 * s, 66.0 * s, 18.0 * s), false);
+                ui.touch_button("close_chat", "Fermer", Rect::new(w - 140.0 * s, 4.0 * s, 66.0 * s, 18.0 * s), false);
+            }
+        }
+        // Infos (coordonnées, fps)
+        let info = format!("{:.0} ips  XYZ {:.1} / {:.1} / {:.1}", self.fps, self.pos_cur.x, self.pos_cur.y - 1.62, self.pos_cur.z);
+        ui.text(&info, 2.0 * s, 2.0 * s, 8.0 * s, 0xFFFFFFFF, true);
+
+        if self.touch_mode && self.screen == Screen::Game {
+            // Croix directionnelle façon Bedrock (en bas à gauche).
+            let b = 26.0 * s;
+            let pad = Rect::new(12.0 * s, h - 3.0 * b - 12.0 * s, 3.0 * b, 3.0 * b);
+            ui.zone("dpad", pad);
+            let (dx, dy) = self.dpad;
+            let arrows = [("^", 1.0, 0.0, dy < -0.3), ("<", 0.0, 1.0, dx < -0.3), (">", 2.0, 1.0, dx > 0.3), ("v", 1.0, 2.0, dy > 0.3)];
+            for (label, cx, cy, on) in arrows {
+                let r = Rect::new(pad.x + cx * b + 2.0, pad.y + cy * b + 2.0, b - 4.0, b - 4.0);
+                ui.fill(r, if on { 0xFFFFFF70 } else { 0x00000060 });
+                ui.frame(r, 1.0 * s, 0xFFFFFF90);
+                ui.text_centered(label, r.x + r.w / 2.0, r.y + (r.h - 8.0 * s) / 2.0, 8.0 * s, 0xFFFFFFFF);
+            }
+            // Accroupi au centre (bascule), sprint en haut à gauche de la croix.
+            let center = Rect::new(pad.x + b + 2.0, pad.y + b + 2.0, b - 4.0, b - 4.0);
+            ui.touch_button("sneak", "s", center, self.keys.sneak);
+            ui.touch_button("sprint", ">>", Rect::new(pad.x + 2.0, pad.y + 2.0, b - 4.0, b - 4.0), self.keys.sprint);
+            // Saut en bas à droite.
+            ui.touch_button("jump", "Saut", Rect::new(w - 12.0 * s - b * 1.4, h - 12.0 * s - b * 1.4, b * 1.4, b * 1.4), self.keys.jump);
+            // Haut d'écran : chat et pause.
+            ui.touch_button("chat", "Chat", Rect::new(w / 2.0 - 60.0 * s, 4.0 * s, 56.0 * s, 16.0 * s), false);
+            ui.touch_button("pause", "II", Rect::new(w - 24.0 * s, 4.0 * s, 20.0 * s, 16.0 * s), false);
+        }
+    }
+}
+
+fn load_assets(data: &PathBuf, status: &Mutex<String>, rt: &tokio::runtime::Handle) -> anyhow::Result<Loaded> {
+    let jar = rt.block_on(assets::ensure_client_jar(data, |m| *status.lock() = m))?;
+    *status.lock() = "Lecture des ressources…".into();
+    let res = Resources::open(&jar, &data.join("resourcepacks"))?;
+    *status.lock() = "Préparation des modèles de blocs…".into();
+    let t0 = Instant::now();
+    let mut baker = ModelBaker::new(&res);
+    let mut baked = Vec::with_capacity(BlockState::MAX_STATE as usize + 1);
+    for id in 0..=BlockState::MAX_STATE {
+        let st = BlockState::try_from(id).unwrap_or(BlockState::AIR);
+        baked.push(baker.bake(st));
+    }
+    *status.lock() = "Assemblage des textures…".into();
+    let atlas = Atlas::build(&res, &baker.textures.names);
+    for b in baked.iter_mut() {
+        models::finalize(b, &atlas.opaque, &atlas.translucent);
+    }
+    log::info!(
+        "{} états de bloc, {} textures (atlas {}x{}) en {:.1} s",
+        baked.len(),
+        baker.textures.names.len(),
+        atlas.image.width(),
+        atlas.image.height(),
+        t0.elapsed().as_secs_f32()
+    );
+    let ui = UiAtlas::build(&res);
+    let reg = BlockRegistry { baked, atlas, fluid_tex: [0, 1] };
+    Ok(Loaded { reg: Arc::new(reg), ui })
+}
