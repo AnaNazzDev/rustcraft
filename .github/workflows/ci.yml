@@ -16,7 +16,7 @@ jobs:
         with:
           key: desktop
       - name: Paquets (Vulkan logiciel)
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq mesa-vulkan-drivers libvulkan1 libxkbcommon-dev > /dev/null
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq mesa-vulkan-drivers libvulkan1 libxkbcommon-dev libasound2-dev pkg-config > /dev/null
       - name: Compilation
         run: |
           set +e

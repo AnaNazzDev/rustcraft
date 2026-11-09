@@ -32,6 +32,8 @@ log = "0.4"
 pollster = "0.4"
 parking_lot = "0.12"
 anyhow = "1"
+cpal = "0.18"
+lewton = "0.10"
 font8x8 = { version = "0.3", default-features = false, features = ["unicode"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]

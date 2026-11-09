@@ -12,6 +12,7 @@ pub mod net;
 pub mod render;
 pub mod serverpack;
 pub mod skins;
+pub mod sound;
 pub mod ui;
 
 use game::Game;

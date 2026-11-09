@@ -37,7 +37,19 @@ pub struct NetState {
     pub pack_pops: Vec<Option<String>>,
     /// Texte au-dessus et au-dessous de la liste des joueurs (Tab).
     pub tab_header: String,
+    pub sounds: Vec<SoundReq>,
     pub tab_footer: String,
+}
+
+/// Son demandé par le serveur : événement (ou état de bloc cassé), lieu ou entité source.
+pub struct SoundReq {
+    pub name: String,
+    pub pos: Option<[f64; 3]>,
+    pub entity: Option<i32>,
+    /// LevelEvent 2001 : état du bloc cassé.
+    pub broken: Option<u32>,
+    pub volume: f32,
+    pub pitch: f32,
 }
 
 pub type Shared = Arc<Mutex<NetState>>;
@@ -299,6 +311,17 @@ fn handle_event(st: &Shared, ev: Event) {
                     s.day_time = Some((c.total_ticks, c.rate, std::time::Instant::now()));
                 }
             }
+            ClientboundGamePacket::Sound(p) => {
+                let pos = Some([p.x as f64 / 8.0, p.y as f64 / 8.0, p.z as f64 / 8.0]);
+                s.sounds.push(SoundReq { name: sound_name(&p.sound), pos, entity: None, broken: None, volume: p.volume, pitch: p.pitch });
+            }
+            ClientboundGamePacket::SoundEntity(p) => {
+                s.sounds.push(SoundReq { name: sound_name(&p.sound), pos: None, entity: Some(p.id.0), broken: None, volume: p.volume, pitch: p.pitch });
+            }
+            ClientboundGamePacket::LevelEvent(e) if e.event_type == 2001 => {
+                let pos = Some([e.pos.x as f64 + 0.5, e.pos.y as f64 + 0.5, e.pos.z as f64 + 0.5]);
+                s.sounds.push(SoundReq { name: String::new(), pos, entity: None, broken: Some(e.data), volume: 1.0, pitch: 0.8 });
+            }
             ClientboundGamePacket::TabList(t) => {
                 s.tab_header = t.header.to_string();
                 s.tab_footer = t.footer.to_string();
@@ -318,6 +341,13 @@ fn handle_event(st: &Shared, ev: Event) {
             _ => {}
         },
         _ => {}
+    }
+}
+
+fn sound_name(h: &azalea::registry::Holder<azalea::registry::builtin::SoundEvent, azalea::core::sound::CustomSound>) -> String {
+    match h {
+        azalea::registry::Holder::Reference(e) => e.to_str().to_string(),
+        azalea::registry::Holder::Direct(c) => c.sound_id.to_string(),
     }
 }
 

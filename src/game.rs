@@ -61,6 +61,7 @@ struct TabEntry {
 
 pub struct Loaded {
     pub reg: Arc<BlockRegistry>,
+    pub res: Arc<Resources>,
     pub ui: UiAtlas,
 }
 
@@ -107,6 +108,11 @@ pub struct Game {
     skins: crate::skins::Skins,
     /// Liste des joueurs affichée (Tab maintenu, ou bouton tactile).
     pub show_tab: bool,
+    sound: crate::sound::Sounds,
+    /// Bloc visé au dernier tour et case de pose (pour les sons de casse et de pose).
+    last_hit: Option<(azalea::BlockPos, BlockState, azalea::BlockPos, BlockState)>,
+    /// Distance parcourue au sol depuis le dernier bruit de pas.
+    step_dist: (f32, Vec3),
     /// Skin du joueur local (personnage de l'inventaire).
     my_skin: Option<crate::skins::Skin>,
     tab: Vec<TabEntry>,
@@ -156,6 +162,7 @@ impl Game {
         std::fs::create_dir_all(data.join("resourcepacks")).ok();
         let cfg: Config = std::fs::read(data.join("config.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let net = Net::new(data.clone());
+        let sound = crate::sound::Sounds::new(data.clone(), net.rt.handle().clone());
         let loading = Arc::new(Mutex::new("Préparation…".to_string()));
         let (tx, loaded_rx) = mpsc::channel();
         let (pack_done_tx, pack_done_rx) = mpsc::channel();
@@ -212,6 +219,9 @@ impl Game {
             data,
             cfg,
             net,
+            sound,
+            last_hit: None,
+            step_dist: (0.0, Vec3::ZERO),
             screen: Screen::Loading,
             loading,
             loaded_rx,
@@ -338,6 +348,87 @@ impl Game {
     }
 
     /// Couleur du ciel du biome où se trouve le joueur, avec un fondu (comme les transitions du jeu).
+    /// Sons du serveur (position, entité ou bloc cassé) et sons locaux : pas, casse et pose.
+    fn update_sounds(&mut self) {
+        let reqs = std::mem::take(&mut self.net.state.lock().sounds);
+        let Some(client) = self.client() else { return };
+        let t = (self.pos_time.elapsed().as_secs_f32() / 0.05).min(1.0);
+        let eye = self.pos_prev.lerp(self.pos_cur, t);
+        self.sound.listener = (eye, self.yaw);
+        let block_name = |st: BlockState| st.to_trait().id().trim_start_matches("minecraft:").to_string();
+        let mut entity_pos: HashMap<i32, Vec3> = HashMap::new();
+        if reqs.iter().any(|r| r.entity.is_some()) {
+            use azalea::core::entity_id::MinecraftEntityId;
+            use azalea::entity::Position;
+            let mut ecs = client.ecs.write();
+            let mut q = ecs.query::<(&MinecraftEntityId, &Position)>();
+            for (id, p) in q.iter(&ecs) {
+                entity_pos.insert(id.0, Vec3::new(p.x as f32, p.y as f32, p.z as f32));
+            }
+        }
+        for r in reqs {
+            let pos = r.pos.map(|p| Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32)).or_else(|| r.entity.and_then(|e| entity_pos.get(&e).copied()));
+            if let Some(id) = r.broken {
+                if let Ok(st) = BlockState::try_from(id) {
+                    let g = crate::sound::block_group(&block_name(st));
+                    self.sound.play(&format!("block.{g}.break"), pos, r.volume, r.pitch);
+                }
+            } else if pos.is_some() || r.entity.is_none() {
+                self.sound.play(&r.name, pos, r.volume, r.pitch);
+            }
+        }
+        if self.screen == Screen::Loading || self.screen == Screen::Menu {
+            return;
+        }
+        let Ok(world) = client.world() else { return };
+        // Pas : un bruit tous les 1,7 bloc parcourus sur un bloc solide.
+        let feet = eye - Vec3::new(0.0, 1.62, 0.0);
+        let under = {
+            let w = world.read();
+            w.get_block_state(azalea::BlockPos::new(feet.x.floor() as i32, (feet.y - 0.2).floor() as i32, feet.z.floor() as i32))
+        };
+        let (dist, last) = self.step_dist;
+        let moved = Vec2::new(self.pos_cur.x - last.x, self.pos_cur.z - last.z).length();
+        self.step_dist = (dist, self.pos_cur);
+        if let Some(st) = under.filter(|s| !s.is_air()) {
+            if moved < 2.0 && !self.keys.sneak {
+                let d = dist + moved;
+                if d > 1.7 {
+                    let g = crate::sound::block_group(&block_name(st));
+                    self.sound.play(&format!("block.{g}.step"), Some(feet), 0.15, 1.0);
+                    self.step_dist.0 = 0.0;
+                } else {
+                    self.step_dist.0 = d;
+                }
+            }
+        }
+        let hit = client.component::<azalea::interact::pick::HitResultComponent>().ok().and_then(|h| match &**h {
+            azalea::core::hit_result::HitResult::Block(b) if !b.miss => Some((b.block_pos, b.block_pos.offset_with_direction(b.direction))),
+            _ => None,
+        });
+        let w = world.read();
+        if let Some((pos, old, side, old_side)) = self.last_hit.take() {
+            let center = |p: azalea::BlockPos| Some(Vec3::new(p.x as f32 + 0.5, p.y as f32 + 0.5, p.z as f32 + 0.5));
+            if let Some(now) = w.get_block_state(pos) {
+                if !old.is_air() && now.is_air() {
+                    let g = crate::sound::block_group(&block_name(old));
+                    self.sound.play(&format!("block.{g}.break"), center(pos), 1.0, 0.8);
+                }
+            }
+            if let Some(now) = w.get_block_state(side) {
+                if old_side.is_air() && !now.is_air() {
+                    let g = crate::sound::block_group(&block_name(now));
+                    self.sound.play(&format!("block.{g}.place"), center(side), 1.0, 0.8);
+                }
+            }
+        }
+        if let Some((pos, side)) = hit {
+            if let (Some(a), Some(b)) = (w.get_block_state(pos), w.get_block_state(side)) {
+                self.last_hit = Some((pos, a, side, b));
+            }
+        }
+    }
+
     fn update_sky_base(&mut self, dt: f32) {
         let target = (|| {
             let loaded = self.loaded.as_ref()?;
@@ -552,6 +643,7 @@ impl Game {
                 Ok(l) => {
                     r.set_atlas(&l.reg.atlas.image);
                     *self.reg_slot.lock() = Some(l.reg.clone());
+                    self.sound.set_resources(l.res.clone());
                     self.loaded = Some(l);
                     self.ui_uploaded = false;
                     self.skins.mark_all_dirty();
@@ -1089,6 +1181,7 @@ impl Game {
         let eye = self.pos_prev.lerp(self.pos_cur, t);
         let cam = Camera { eye, yaw: self.yaw, pitch: self.pitch, fov_deg: 70.0, far: (self.cfg.render_distance as f32 + 1.0) * 16.0 };
         self.update_sky_base(dt);
+        self.update_sounds();
         let sky = self.sky_now();
 
         let views = match self.anchor {
@@ -1613,6 +1706,10 @@ fn load_assets(data: &PathBuf, status: &Mutex<String>, rt: &tokio::runtime::Hand
         log::warn!("langue {} indisponible : {e}", crate::lang::LANG);
     }
     crate::lang::load(data, &res);
+    *status.lock() = "Sons…".into();
+    if let Err(e) = rt.block_on(crate::sound::ensure_index(data)) {
+        log::warn!("index des sons indisponible : {e}");
+    }
     *status.lock() = "Préparation des modèles de blocs…".into();
     let t0 = Instant::now();
     let mut baker = ModelBaker::new(&res);
@@ -1667,7 +1764,7 @@ fn load_assets(data: &PathBuf, status: &Mutex<String>, rt: &tokio::runtime::Hand
         foliage_map: res.read_png("minecraft/textures/colormap/foliage.png"),
         biomes: Default::default(),
     };
-    Ok(Loaded { reg: Arc::new(reg), ui })
+    Ok(Loaded { reg: Arc::new(reg), res: Arc::new(res), ui })
 }
 
 /// Nom lisible d'un objet (« diamond_sword » → « Diamond sword »).
