@@ -1202,6 +1202,11 @@ fn load_assets(data: &PathBuf, status: &Mutex<String>, rt: &tokio::runtime::Hand
     let jar = rt.block_on(assets::ensure_client_jar(data, |m| *status.lock() = m))?;
     *status.lock() = "Lecture des ressources…".into();
     let res = Resources::open(&jar, &data.join("resourcepacks"))?;
+    *status.lock() = "Traductions…".into();
+    if let Err(e) = rt.block_on(crate::lang::ensure(data)) {
+        log::warn!("langue {} indisponible : {e}", crate::lang::LANG);
+    }
+    crate::lang::load(data, &res);
     *status.lock() = "Préparation des modèles de blocs…".into();
     let t0 = Instant::now();
     let mut baker = ModelBaker::new(&res);
@@ -1261,12 +1266,7 @@ fn load_assets(data: &PathBuf, status: &Mutex<String>, rt: &tokio::runtime::Hand
 
 /// Nom lisible d'un objet (« diamond_sword » → « Diamond sword »).
 fn item_label(id: &str) -> String {
-    let t = id.trim_start_matches("minecraft:").replace('_', " ");
-    let mut c = t.chars();
-    match c.next() {
-        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
-        None => String::new(),
-    }
+    crate::lang::item_name(id)
 }
 
 /// Positions des étoiles (directions unitaires), taille et rotation, tirées une fois pour toutes.

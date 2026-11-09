@@ -3,6 +3,7 @@ pub mod atlas;
 pub mod game;
 pub mod inv;
 pub mod items;
+pub mod lang;
 pub mod light;
 pub mod mesh;
 pub mod models;

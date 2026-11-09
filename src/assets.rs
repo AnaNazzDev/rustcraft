@@ -8,7 +8,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub const MC_VERSION: &str = "26.2";
-const MANIFEST: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
+pub const MANIFEST: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 
 /// Télécharge le client.jar de la version visée s'il manque ou s'il est abîmé.
 pub async fn ensure_client_jar(data: &Path, progress: impl Fn(String)) -> Result<PathBuf> {
