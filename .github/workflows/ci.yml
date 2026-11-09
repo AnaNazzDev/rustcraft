@@ -43,7 +43,7 @@ jobs:
           set -o pipefail
           ./target/debug/rustcraft --shot menu.png --menu --size 1280x800 || true
           ./target/debug/rustcraft --shot touch.png --menu --touch --size 1280x800 || true
-          ./target/debug/rustcraft --shot world.png --server localhost --offline Bot --wait 25 --pitch 20 --size 1280x800 --touch 2>&1 | tail -40
+          ./target/debug/rustcraft --shot world.png --server localhost --offline Bot --wait 25 --pitch 20 --size 1280x800 --touch --icons icons.png --chat "/gamemode survival;/give Bot grass_block 64;/give Bot oak_stairs 12;/give Bot diamond_sword;/give Bot torch 32;/give Bot furnace;/give Bot oak_leaves 5;/give Bot glass 3;/give Bot bread 7;/xp add Bot 5 levels;/effect give Bot instant_damage 1 0" 2>&1 | tail -40
           ls -la *.png; test -f menu.png && test -f touch.png && test -f world.png
       - name: Journal serveur
         if: always()

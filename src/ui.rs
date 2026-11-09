@@ -24,12 +24,12 @@ pub struct UiAtlas {
 }
 
 impl UiAtlas {
-    pub fn build(res: &Resources) -> UiAtlas {
+    pub fn build(res: &Resources, icons: Vec<(String, RgbaImage)>) -> UiAtlas {
         let mut pieces: Vec<(String, RgbaImage)> = Vec::new();
         let mut white = RgbaImage::new(4, 4);
         white.pixels_mut().for_each(|p| *p = image::Rgba([255, 255, 255, 255]));
         pieces.push(("white".into(), white));
-        for s in ["hud/crosshair", "hud/hotbar", "hud/hotbar_selection", "hud/heart/full", "hud/heart/container", "hud/heart/half", "hud/food_full", "hud/food_empty", "hud/food_half", "widget/button", "widget/button_highlighted"] {
+        for s in ["hud/crosshair", "hud/hotbar", "hud/hotbar_selection", "hud/heart/full", "hud/heart/container", "hud/heart/half", "hud/food_full", "hud/food_empty", "hud/food_half", "hud/experience_bar_background", "hud/experience_bar_progress", "hud/heart/hardcore_full", "widget/button", "widget/button_highlighted"] {
             if let Some(img) = res.read_png(&format!("minecraft/textures/gui/sprites/{s}.png")) {
                 pieces.push((s.to_string(), img));
             }
@@ -63,6 +63,7 @@ impl UiAtlas {
             }
         }
 
+        pieces.extend(icons);
         // Rangement simple en étagères.
         let width = 1024u32;
         let mut x = 0u32;
@@ -197,6 +198,18 @@ impl<'a> Ui<'a> {
         self.fill(Rect::new(r.x, r.y + r.h - t, r.w, t), color);
         self.fill(Rect::new(r.x, r.y, t, r.h), color);
         self.fill(Rect::new(r.x + r.w - t, r.y, t, r.h), color);
+    }
+
+    pub fn has_sprite(&self, name: &str) -> bool {
+        self.atlas.sprites.contains_key(name)
+    }
+
+    /// Partie gauche d'un sprite (barre d'XP) : `frac` de 0 à 1.
+    pub fn sprite_part(&mut self, name: &str, r: Rect, frac: f32, color: u32) {
+        if let Some(uv) = self.atlas.sprites.get(name).copied() {
+            let f = frac.clamp(0.0, 1.0);
+            self.quad(Rect::new(r.x, r.y, r.w * f, r.h), [uv[0], uv[1], uv[0] + (uv[2] - uv[0]) * f, uv[3]], rgba(color));
+        }
     }
 
     pub fn sprite(&mut self, name: &str, r: Rect, color: u32) -> bool {

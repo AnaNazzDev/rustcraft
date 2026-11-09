@@ -787,6 +787,74 @@ impl Game {
         ui.text(&ver, 2.0 * s, h - 10.0 * s, 8.0 * s, 0xFFFFFF90, true);
     }
 
+    /// Objets de la barre, cœurs, faim et expérience (positions du jeu, en pixels d'interface).
+    fn draw_status(&self, ui: &mut Ui, client: &azalea::Client, hb: Rect) {
+        use azalea::core::game_type::GameMode;
+        let s = ui.scale;
+        if let Ok(menu) = client.menu() {
+            let start = *menu.hotbar_slots_range().start();
+            for i in 0..9 {
+                let Some(stack) = menu.slot(start + i) else { continue };
+                if stack.is_empty() {
+                    continue;
+                }
+                let r = Rect::new(hb.x + (3.0 + i as f32 * 20.0) * s, hb.y + 3.0 * s, 16.0 * s, 16.0 * s);
+                let name = format!("item:{}", stack.kind().to_str());
+                if !ui.sprite(&name, r, 0xFFFFFFFF) {
+                    ui.fill(Rect::new(r.x + 4.0 * s, r.y + 4.0 * s, 8.0 * s, 8.0 * s), 0xFF00FFC0);
+                }
+                let n = stack.count();
+                if n > 1 {
+                    let t = n.to_string();
+                    let tw = ui.text_width(&t, 8.0 * s);
+                    ui.text(&t, r.x + 17.0 * s - tw, r.y + 9.0 * s, 8.0 * s, 0xFFFFFFFF, true);
+                }
+            }
+        }
+        let mode = client.component::<GameMode>().map(|g| *g).unwrap_or(GameMode::Survival);
+        if !matches!(mode, GameMode::Survival | GameMode::Adventure) {
+            return;
+        }
+        let base_y = hb.y + hb.h;
+        // Barre d'expérience
+        if let Ok(xp) = client.experience() {
+            let bar = Rect::new(hb.x, base_y - 29.0 * s, 182.0 * s, 5.0 * s);
+            ui.sprite("hud/experience_bar_background", bar, 0xFFFFFFFF);
+            ui.sprite_part("hud/experience_bar_progress", bar, xp.progress, 0xFFFFFFFF);
+            if xp.level > 0 {
+                let t = xp.level.to_string();
+                let tw = ui.text_width(&t, 8.0 * s);
+                ui.text(&t, hb.x + 91.0 * s - tw / 2.0, base_y - 35.0 * s, 8.0 * s, 0x80FF20FF, true);
+            }
+        }
+        // Cœurs
+        let hp = client.entity().health().unwrap_or(20.0).max(0.0).ceil() as i32;
+        for i in 0..10 {
+            let r = Rect::new(hb.x + i as f32 * 8.0 * s, base_y - 39.0 * s, 9.0 * s, 9.0 * s);
+            ui.sprite("hud/heart/container", r, 0xFFFFFFFF);
+            let v = hp - i * 2;
+            if v >= 2 {
+                ui.sprite("hud/heart/full", r, 0xFFFFFFFF);
+            } else if v == 1 {
+                ui.sprite("hud/heart/half", r, 0xFFFFFFFF);
+            }
+        }
+        // Faim
+        if let Ok(h) = client.hunger() {
+            let food = h.food as i32;
+            for i in 0..10 {
+                let r = Rect::new(hb.x + (182.0 - 9.0 - i as f32 * 8.0) * s, base_y - 39.0 * s, 9.0 * s, 9.0 * s);
+                ui.sprite("hud/food_empty", r, 0xFFFFFFFF);
+                let v = food - i * 2;
+                if v >= 2 {
+                    ui.sprite("hud/food_full", r, 0xFFFFFFFF);
+                } else if v == 1 {
+                    ui.sprite("hud/food_half", r, 0xFFFFFFFF);
+                }
+            }
+        }
+    }
+
     fn draw_hud(&self, ui: &mut Ui, in_world: bool) {
         let (w, h, s) = (ui.width, ui.height, ui.scale);
         if !in_world {
@@ -810,6 +878,9 @@ impl Game {
         ui.sprite("hud/hotbar_selection", sel, 0xFFFFFFFF);
         for i in 0..9 {
             ui.zone(&format!("slot:{i}"), Rect::new(hb.x + i as f32 * 20.0 * s, hb.y, 20.0 * s, 22.0 * s));
+        }
+        if let Some(client) = self.client() {
+            self.draw_status(ui, &client, hb);
         }
         // Chat (les 10 dernières lignes)
         let chat: Vec<String> = self.net.state.lock().chat.iter().rev().take(10).cloned().collect();
@@ -875,11 +946,30 @@ fn load_assets(data: &PathBuf, status: &Mutex<String>, rt: &tokio::runtime::Hand
         let st = BlockState::try_from(id).unwrap_or(BlockState::AIR);
         baked.push(baker.bake(st));
     }
+    // Modèles d'objets (avant l'atlas : leurs textures de bloc doivent y être).
+    let mut item_models = Vec::new();
+    {
+        use azalea::registry::builtin::ItemKind;
+        use azalea::registry::Registry;
+        let mut id = 1;
+        while let Some(k) = ItemKind::from_u32(id) {
+            if let Some(m) = baker.item_model(k.to_str()) {
+                item_models.push((k.to_str().to_string(), m));
+            }
+            id += 1;
+        }
+    }
     *status.lock() = "Assemblage des textures…".into();
     let atlas = Atlas::build(&res, &baker.textures.names);
     for b in baked.iter_mut() {
         models::finalize(b, &atlas.opaque, &atlas.translucent);
     }
+    *status.lock() = "Icônes des objets…".into();
+    let icons: Vec<(String, image::RgbaImage)> = item_models
+        .iter()
+        .filter_map(|(name, m)| crate::items::render(&res, &atlas, m).map(|img| (format!("item:{name}"), img)))
+        .collect();
+    log::info!("{} icônes d'objets sur {} objets", icons.len(), item_models.len());
     log::info!(
         "{} états de bloc, {} textures (atlas {}x{}) en {:.1} s",
         baked.len(),
@@ -888,7 +978,7 @@ fn load_assets(data: &PathBuf, status: &Mutex<String>, rt: &tokio::runtime::Hand
         atlas.image.height(),
         t0.elapsed().as_secs_f32()
     );
-    let ui = UiAtlas::build(&res);
+    let ui = UiAtlas::build(&res, icons);
     let reg = BlockRegistry {
         baked,
         atlas,

@@ -434,3 +434,109 @@ fn default_uv(d: usize, f: Vec3, t: Vec3) -> [f32; 4] {
         _ => [16.0 - t.z, 16.0 - t.y, 16.0 - f.z, 16.0 - f.y],
     }
 }
+
+/// Modèle d'objet tel qu'affiché dans l'interface.
+pub enum ItemModel {
+    /// Calques 2D (item/generated) : (texture, teinte RGB ou None).
+    Flat(Vec<(String, Option<u32>)>),
+    /// Modèle 3D (blocs, etc.) cuit en quads, avec la transformation « gui » et la teinte des faces teintées.
+    Block { baked: Baked, rot: Vec3, trans: Vec3, scale: Vec3, tint: Option<u32> },
+}
+
+impl ModelBaker<'_> {
+    /// Lit `items/<id>.json` et prépare le modèle d'interface de l'objet.
+    pub fn item_model(&mut self, item: &str) -> Option<ItemModel> {
+        let (ns, p) = split_id(item);
+        let def = self.res.read_json(&format!("{ns}/items/{p}.json"))?;
+        let (model, tints) = find_item_model(def.get("model")?)?;
+        // Parcours des parents : calques 2D ? éléments ? transformation gui ?
+        let mut generated = false;
+        let mut has_elements = false;
+        let mut gui: Option<Value> = None;
+        let mut cur = Some(model.clone());
+        for _ in 0..32 {
+            let Some(m) = cur.take() else { break };
+            let (_, mp) = split_id(&m);
+            if mp == "builtin/generated" || mp == "item/generated" {
+                generated = true;
+            }
+            let Some(json) = self.model(&m) else { break };
+            has_elements |= json.get("elements").is_some();
+            if gui.is_none() {
+                gui = json.get("display").and_then(|d| d.get("gui")).cloned();
+            }
+            cur = json.get("parent").and_then(|p| p.as_str()).map(|s| s.to_string());
+        }
+        let (textures, _) = self.resolve(&model);
+        if generated && !has_elements {
+            let mut layers = Vec::new();
+            for i in 0..8 {
+                let Some(t) = textures.get(&format!("layer{i}")) else { break };
+                let Some(t) = Self::texture_ref(&textures, t) else { break };
+                layers.push((t, tints.get(i).copied().flatten()));
+            }
+            return (!layers.is_empty()).then_some(ItemModel::Flat(layers));
+        }
+        if !has_elements {
+            // Objets « spéciaux » (coffres, têtes, bannières…) : on montre la texture de particules.
+            let t = textures.get("particle").and_then(|t| Self::texture_ref(&textures, t))?;
+            return Some(ItemModel::Flat(vec![(t, None)]));
+        }
+        let mut baked = Baked::default();
+        self.bake_model(&model, 0.0, 0.0, false, Tint::Grass, &mut baked);
+        let g = |k: &str, d: [f32; 3]| -> Vec3 {
+            gui.as_ref()
+                .and_then(|g| g.get(k))
+                .and_then(|a| a.as_array())
+                .map(|a| Vec3::new(f(a, 0), f(a, 1), f(a, 2)))
+                .unwrap_or(Vec3::from(d))
+        };
+        let rot = g("rotation", [30.0, 225.0, 0.0]);
+        let trans = g("translation", [0.0, 0.0, 0.0]);
+        let scale = g("scale", [0.625, 0.625, 0.625]);
+        Some(ItemModel::Block { baked, rot, trans, scale, tint: tints.first().copied().flatten() })
+    }
+}
+
+/// Trouve le premier modèle simple d'une définition d'objet, avec ses teintes.
+fn find_item_model(v: &Value) -> Option<(String, Vec<Option<u32>>)> {
+    match v {
+        Value::Object(o) => {
+            let ty = o.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            if ty.ends_with("model") && !ty.ends_with("special") {
+                if let Some(m) = o.get("model").and_then(|m| m.as_str()) {
+                    let tints = o
+                        .get("tints")
+                        .and_then(|t| t.as_array())
+                        .map(|a| a.iter().map(item_tint).collect())
+                        .unwrap_or_default();
+                    return Some((m.to_string(), tints));
+                }
+            }
+            if ty.ends_with("special") {
+                if let Some(b) = o.get("base").and_then(|m| m.as_str()) {
+                    return Some((b.to_string(), Vec::new()));
+                }
+            }
+            for k in ["fallback", "on_false", "model", "cases", "entries", "models"] {
+                if let Some(x) = o.get(k).and_then(find_item_model) {
+                    return Some(x);
+                }
+            }
+            o.values().find_map(find_item_model)
+        }
+        Value::Array(a) => a.iter().find_map(find_item_model),
+        _ => None,
+    }
+}
+
+fn item_tint(t: &Value) -> Option<u32> {
+    let ty = t.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    let num = |k: &str| t.get(k).and_then(|v| v.as_i64()).map(|v| v as u32 & 0xFFFFFF);
+    match ty.trim_start_matches("minecraft:") {
+        "constant" => num("value"),
+        "grass" => Some(0x91BD59),
+        "foliage" => Some(0x77AB2F),
+        _ => num("default").or(Some(0xFFFFFF)),
+    }
+}
