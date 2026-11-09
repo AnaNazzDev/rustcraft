@@ -13,6 +13,8 @@ use std::sync::Arc;
 #[derive(Default)]
 pub struct NetState {
     pub status: String,
+    /// Étape de la connexion en cours (TCP, chiffrement, configuration…), pour les messages.
+    pub phase: &'static str,
     pub client: Option<Client>,
     pub connected: bool,
     pub chat: VecDeque<String>,
@@ -182,7 +184,12 @@ impl Net {
                 }
             };
             log::info!("{address} -> {}", resolved.socket);
-            st.lock().status = format!("Connexion à {address} ({})…", resolved.socket);
+            crate::diag::clear();
+            {
+                let mut s = st.lock();
+                s.phase = "connexion TCP";
+                s.status = format!("Connexion à {address} ({})…", resolved.socket);
+            }
             let (client, mut rx) = match Client::join(account, &resolved).await {
                 Ok(v) => v,
                 Err(e) => {
@@ -195,10 +202,10 @@ impl Net {
                 let st2 = st.clone();
                 let sock = resolved.socket;
                 tokio::task::spawn_local(async move {
-                    tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(25)).await;
                     let mut s = st2.lock();
                     if s.status.starts_with("Connexion à") {
-                        s.status = format!("Pas de réponse de {sock} : serveur éteint, mauvais port ou pare-feu.");
+                        s.status = stuck_message(s.phase, &sock.to_string(), crate::diag::last());
                     }
                 });
             }
@@ -212,7 +219,9 @@ impl Net {
             {
                 use azalea::app::Update;
                 use azalea::ecs::message::MessageReader;
+                use azalea::ecs::query::Has;
                 use azalea::ecs::schedule::Schedules;
+                use azalea::ecs::system::Query;
                 use azalea::packet::game::ResourcePackEvent;
                 let st2 = st.clone();
                 let sys = move |mut ev: MessageReader<ResourcePackEvent>| {
@@ -221,7 +230,54 @@ impl Net {
                         st2.lock().pack_requests.push(crate::serverpack::PackRequest { id: e.id.to_string(), url: e.url.clone(), hash: e.hash.clone() });
                     }
                 };
-                client.ecs.write().resource_mut::<Schedules>().add_systems(Update, sys);
+                // Suivi de l'étape : azalea ne prévient qu'à l'entrée dans le monde (Login), et
+                // une authentification Mojang ratée est seulement journalisée.
+                let st3 = st.clone();
+                let entity = client.entity;
+                let phase = move |q: Query<(
+                    Has<azalea::join::CreateConnectionTask>,
+                    Has<azalea::packet::login::InLoginState>,
+                    Has<azalea::login::AuthTask>,
+                    Has<azalea::login::IsAuthenticated>,
+                    Has<azalea::InConfigState>,
+                    Has<azalea::InGameState>,
+                )>| {
+                    let Ok((tcp, login, auth, authed, config, game)) = q.get(entity) else { return };
+                    let phase = if tcp {
+                        "connexion TCP"
+                    } else if auth {
+                        "authentification Mojang"
+                    } else if config {
+                        "configuration"
+                    } else if login && authed {
+                        "chiffrement"
+                    } else if login {
+                        "identification"
+                    } else if game {
+                        "entrée dans le monde"
+                    } else {
+                        return;
+                    };
+                    let mut s = st3.lock();
+                    if s.phase != phase && s.status.starts_with("Connexion à") {
+                        s.phase = phase;
+                        if let Some(i) = s.status.rfind(')') {
+                            s.status.truncate(i + 1);
+                            s.status += &format!(" : {phase}…");
+                        }
+                    }
+                    // Échec d'authentification : azalea abandonne sans rien dire, le serveur finira
+                    // par couper ; on l'affiche tout de suite.
+                    if authed && login && s.status.starts_with("Connexion à") {
+                        if let Some(e) = crate::diag::last().filter(|e| e.contains("authentication")) {
+                            s.status = format!("Authentification Mojang refusée : {e}");
+                        }
+                    }
+                };
+                let mut ecs = client.ecs.write();
+                let mut schedules = ecs.resource_mut::<Schedules>();
+                schedules.add_systems(Update, sys);
+                schedules.add_systems(Update, phase);
             }
             while let Some(ev) = rx.recv().await {
                 handle_event(&st, ev);
@@ -239,6 +295,18 @@ impl Net {
         }
         s.connected = false;
         s.world_reset = true;
+    }
+}
+
+/// Message affiché quand la connexion n'aboutit pas, selon l'étape où elle s'est arrêtée.
+fn stuck_message(phase: &str, sock: &str, err: Option<String>) -> String {
+    let detail = err.map(|e| format!(" Détail : {e}")).unwrap_or_default();
+    match phase {
+        "connexion TCP" => format!(
+            "Pas de réponse de {sock} : serveur éteint, mauvais port, ou réseau (Wi-Fi) qui bloque ce port.{detail}"
+        ),
+        "authentification Mojang" => format!("Authentification Mojang trop longue (session.minecraft.net).{detail}"),
+        _ => format!("Connexion bloquée à l'étape « {phase} » avec {sock}.{detail}"),
     }
 }
 

@@ -1,5 +1,6 @@
 pub mod assets;
 pub mod atlas;
+pub mod diag;
 pub mod entities;
 pub mod game;
 pub mod inv;
@@ -253,6 +254,7 @@ pub fn run(event_loop: EventLoop<()>, data: PathBuf) {
 fn android_main(app: winit::platform::android::activity::AndroidApp) {
     use winit::platform::android::EventLoopBuilderExtAndroid;
     android_logger::init_once(android_logger::Config::default().with_max_level(log::LevelFilter::Info).with_tag("rustcraft"));
+    diag::init();
     std::panic::set_hook(Box::new(|p| log::error!("PANIC : {p}")));
     // Dossier externe de l'appli (Android/data/fr.multiverse.rustcraft/files) :
     // on peut y déposer des resource packs depuis un PC ou un gestionnaire de fichiers.

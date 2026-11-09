@@ -18,6 +18,7 @@ fn flag(name: &str) -> bool {
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,azalea=warn,wgpu=warn,naga=warn")).init();
+    rustcraft::diag::init();
     let data = PathBuf::from(arg("--data").unwrap_or_else(|| "rustcraft-data".into()));
     if let Some(out) = arg("--shot") {
         std::process::exit(match shot(data, &out) {
