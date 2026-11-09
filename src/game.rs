@@ -2090,10 +2090,11 @@ fn build_displays(tr: &crate::display::Tracker, models: &mut crate::display::Mod
                 let mut ui = Ui::new(&loaded.ui, 100000.0, 100000.0);
                 let widths: Vec<f32> = lines.iter().map(|l| ui.rich_width(l, 8.0)).collect();
                 let w = widths.iter().cloned().fold(0.0, f32::max);
-                let h = lines.len() as f32 * 9.0;
+                // Hauteur de ligne du jeu : 9 + 1.
+                let h = lines.len() as f32 * 10.0 - 1.0;
                 let bg = net.background as u32;
                 if (bg >> 24) > 0 {
-                    ui.fill(Rect::new(-1.0, -1.0, w + 2.0, h + 1.0), (bg << 8) | (bg >> 24));
+                    ui.fill(Rect::new(-1.0, -1.0, w + 1.0, h + 1.0), (bg << 8) | (bg >> 24));
                 }
                 for (i, l) in lines.iter().enumerate() {
                     let x = if net.flags & 0x08 != 0 {
@@ -2103,10 +2104,10 @@ fn build_displays(tr: &crate::display::Tracker, models: &mut crate::display::Mod
                     } else {
                         (w - widths[i]) / 2.0
                     };
-                    ui.rich(l, x, i as f32 * 9.0, 8.0);
+                    ui.rich(l, x, i as f32 * 10.0, 8.0);
                 }
-                // TextDisplayRenderer : échelle -0,025, recentrage, texte au-dessus du point.
-                let m = base * Mat4::from_scale(Vec3::splat(-0.025)) * Mat4::from_translation(Vec3::new(1.0 - w / 2.0, -h, 0.0));
+                // TextDisplayRenderer : demi-tour (Y), échelle -0,025, recentrage, texte au-dessus du point.
+                let m = base * Mat4::from_rotation_y(std::f32::consts::PI) * Mat4::from_scale(Vec3::splat(-0.025)) * Mat4::from_translation(Vec3::new(1.0 - w / 2.0, -h, 0.0));
                 let alpha = net.opacity as f32 / 255.0;
                 let off = out.text.0.len() as u32;
                 for v in &ui.verts {
