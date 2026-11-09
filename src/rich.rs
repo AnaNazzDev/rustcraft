@@ -5,6 +5,7 @@ use azalea::FormattedText;
 use azalea::chat::translatable_component::PrimitiveOrComponent;
 use azalea_inventory::components::{CustomName, ItemName, Lore, Rarity, TooltipDisplay};
 use azalea_inventory::ItemStack;
+use std::sync::Arc;
 
 /// Un morceau de texte d'un seul style. `color` en 0xRRGGBB.
 #[derive(Clone, Debug, PartialEq)]
@@ -12,14 +13,32 @@ pub struct Span {
     pub text: String,
     pub color: u32,
     pub bold: bool,
+    /// Police du composant (None = minecraft:default).
+    pub font: Option<Arc<str>>,
+    /// Couleur d'ombre ARGB imposée (`shadow_color` ; alpha 0 = pas d'ombre).
+    pub shadow: Option<u32>,
+}
+
+impl Span {
+    pub fn new(text: impl Into<String>, color: u32) -> Span {
+        Span { text: text.into(), color, bold: false, font: None, shadow: None }
+    }
 }
 
 pub type Line = Vec<Span>;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Default)]
 struct St {
     color: u32,
     bold: bool,
+    font: Option<Arc<str>>,
+    shadow: Option<u32>,
+}
+
+impl St {
+    fn color(color: u32) -> St {
+        St { color, ..Default::default() }
+    }
 }
 
 /// Couleurs des codes § 0-f.
@@ -28,22 +47,22 @@ const LEGACY: [u32; 16] = [
     0xFF55FF, 0xFFFF55, 0xFFFFFF,
 ];
 
-fn push(out: &mut Line, text: &str, st: St) {
+fn push(out: &mut Line, text: &str, st: &St) {
     if text.is_empty() {
         return;
     }
     // Codes § hérités dans le texte brut (encore courants sur les serveurs).
-    let mut cur = st;
+    let mut cur = st.clone();
     let mut buf = String::new();
     let mut it = text.chars().peekable();
     while let Some(c) = it.next() {
         if c == '§' {
             if let Some(code) = it.next() {
-                flush(out, &mut buf, cur);
+                flush(out, &mut buf, &cur);
                 match code.to_ascii_lowercase() {
-                    d @ ('0'..='9' | 'a'..='f') => cur = St { color: LEGACY[d.to_digit(16).unwrap_or(15) as usize], bold: false },
+                    d @ ('0'..='9' | 'a'..='f') => cur = St { color: LEGACY[d.to_digit(16).unwrap_or(15) as usize], bold: false, ..st.clone() },
                     'l' => cur.bold = true,
-                    'r' => cur = st,
+                    'r' => cur = st.clone(),
                     _ => {}
                 }
             }
@@ -51,16 +70,16 @@ fn push(out: &mut Line, text: &str, st: St) {
         }
         buf.push(c);
     }
-    flush(out, &mut buf, cur);
+    flush(out, &mut buf, &cur);
 }
 
-fn flush(out: &mut Line, buf: &mut String, st: St) {
+fn flush(out: &mut Line, buf: &mut String, st: &St) {
     if buf.is_empty() {
         return;
     }
     match out.last_mut() {
-        Some(l) if l.color == st.color && l.bold == st.bold => l.text.push_str(buf),
-        _ => out.push(Span { text: buf.clone(), color: st.color, bold: st.bold }),
+        Some(l) if l.color == st.color && l.bold == st.bold && l.font == st.font && l.shadow == st.shadow => l.text.push_str(buf),
+        _ => out.push(Span { text: buf.clone(), color: st.color, bold: st.bold, font: st.font.clone(), shadow: st.shadow }),
     }
     buf.clear();
 }
@@ -105,11 +124,21 @@ fn format(pattern: &str, args: &[String]) -> String {
     out
 }
 
-fn walk(t: &FormattedText, parent: St, out: &mut Line) {
+fn walk(t: &FormattedText, parent: &St, out: &mut Line) {
     let style = &t.get_base().style;
-    let st = St { color: style.color.as_ref().map(|c| c.value & 0xFFFFFF).unwrap_or(parent.color), bold: style.bold.unwrap_or(parent.bold) };
+    let st = St {
+        color: style.color.as_ref().map(|c| c.value & 0xFFFFFF).unwrap_or(parent.color),
+        bold: style.bold.unwrap_or(parent.bold),
+        font: match &style.font {
+            // minecraft:default et la police par défaut sont la même chose.
+            Some(f) if f == "minecraft:default" || f == "default" => None,
+            Some(f) => Some(Arc::from(f.as_str())),
+            None => parent.font.clone(),
+        },
+        shadow: style.shadow_color.or(parent.shadow),
+    };
     match t {
-        FormattedText::Text(c) => push(out, &c.text, st),
+        FormattedText::Text(c) => push(out, &c.text, &st),
         FormattedText::Translatable(c) => {
             // Les arguments sont aplatis dans le style du texte traduit.
             let args: Vec<String> = c
@@ -127,24 +156,24 @@ fn walk(t: &FormattedText, parent: St, out: &mut Line) {
                 })
                 .collect();
             let pattern = crate::lang::get(&c.key).or(c.fallback.as_deref()).unwrap_or(&c.key);
-            push(out, &format(pattern, &args), st);
+            push(out, &format(pattern, &args), &st);
         }
     }
     for s in &t.get_base().siblings {
-        walk(s, st, out);
+        walk(s, &st, out);
     }
 }
 
 /// Composant → morceaux stylés, avec la couleur par défaut donnée.
 pub fn line(t: &FormattedText, color: u32) -> Line {
     let mut out = Vec::new();
-    walk(t, St { color, bold: false }, &mut out);
+    walk(t, &St::color(color), &mut out);
     out
 }
 
 /// Texte simple d'une seule couleur.
 pub fn text(t: impl Into<String>, color: u32) -> Line {
-    vec![Span { text: t.into(), color, bold: false }]
+    vec![Span::new(t, color)]
 }
 
 pub fn plain(l: &Line) -> String {
@@ -170,7 +199,7 @@ pub fn name(stack: &ItemStack) -> Line {
     if let Some(n) = patch.get::<ItemName>() {
         return line(&n.name, col);
     }
-    vec![Span { text: crate::lang::item_name(stack.kind().to_str()), color: col, bold: false }]
+    vec![Span::new(crate::lang::item_name(stack.kind().to_str()), col)]
 }
 
 /// Infobulle complète (nom + lore) ; vide si le serveur la cache.
@@ -194,7 +223,7 @@ mod tests {
     #[test]
     fn legacy_and_format() {
         let mut l = Vec::new();
-        push(&mut l, "§aVert §lgras§r normal", St { color: 0xFFFFFF, bold: false });
+        push(&mut l, "§aVert §lgras§r normal", &St::color(0xFFFFFF));
         assert_eq!(l.len(), 3);
         assert_eq!(l[0].color, 0x55FF55);
         assert!(l[1].bold);

@@ -22,6 +22,8 @@ stone = png(16, 16, lambda x, y: (220, 30, 30, 255) if (x // 4 + y // 4) % 2 els
 green = png(16, 16, lambda x, y: (40, 210, 60, 255) if (x // 4 + y // 4) % 2 else (10, 120, 30, 255))
 smile = png(8, 8, lambda x, y: (255, 220, 0, 255) if (x in (0, 7) or y in (0, 7) or (y == 2 and x in (2, 5)) or (y == 5 and 2 <= x <= 5)) else (0, 0, 0, 0))
 ruby = png(16, 16, lambda x, y: (255, 255, 255, 255) if abs(x - 7.5) + abs(y - 7.5) < 6 else (0, 0, 0, 0))
+bonetex = png(16, 16, lambda x, y: (240, 240, 240, 255) if (x // 4 + y // 4) % 2 else (90, 90, 200, 255))
+hudbar = png(64, 16, lambda x, y: (10, 40, 60, 255) if x in (0, 63) or y in (0, 15) else (40, 220, 255, 255))
 frame = png(16, 16, lambda x, y: (255, 200, 0, 255) if x in (0, 15) or y in (0, 15) else (0, 0, 0, 0))
 J = lambda v: json.dumps(v)
 buf = io.BytesIO()
@@ -36,6 +38,14 @@ with zipfile.ZipFile(buf, "w") as z:
     z.writestr("assets/rctest/textures/font/smile.png", smile)
     z.writestr("assets/rctest/textures/item/ruby.png", ruby)
     z.writestr("assets/rctest/textures/item/frame.png", frame)
+    z.writestr("assets/rctest/textures/item/bonetex.png", bonetex)
+    # HUD façon BetterHud : police rctest:hud (référence + espace) dont le glyphe a un ascent
+    # énorme (élément 7 : bit = (1024+7) << 13), replacé par le text.vsh du pack (10 %, 50 %).
+    z.writestr("assets/rctest/textures/font/hudbar.png", hudbar)
+    z.writestr("assets/rctest/font/hudref.json", J({"providers": [{"type": "bitmap", "file": "rctest:font/hudbar.png", "ascent": 10 - ((1031 << 13) + 4105), "height": 16, "chars": ["\ue100"]}]}))
+    z.writestr("assets/rctest/font/hud.json", J({"providers": [{"type": "reference", "id": "rctest:hudref"}, {"type": "space", "advances": {"\ue1ff": -20}}]}))
+    z.writestr("assets/minecraft/shaders/core/text.vsh", "#version 330\n#define HEIGHT_BIT 13\n#define MAX_BIT 10\n#define ADD_OFFSET 4095\n#define DEFAULT_OFFSET 10\n"
+        "void main() {int id = 0;switch (id) {case 7:xGui = ui.x * 10.0 / 100.0;yGui = ui.y * 50.0 / 100.0;break;case 8:opacity = 0.05;break;}}\n")
     for m in ("ruby", "frame"):
         z.writestr(f"assets/rctest/models/item/{m}.json", J({"parent": "minecraft:item/generated", "textures": {"layer0": f"rctest:item/{m}"}}))
     ruby_model = {"type": "minecraft:model", "model": "rctest:item/ruby", "tints": [{"type": "minecraft:custom_model_data", "index": 0, "default": 16711680}]}
@@ -47,7 +57,7 @@ with zipfile.ZipFile(buf, "w") as z:
             ruby_model]}}], "fallback": ruby_model}}))
     # Os façon ModelEngine : item_model -> modèle à éléments (0..16), teinte custom_model_data.
     face = lambda: {d: {"uv": [0, 0, 16, 16], "texture": "#0", "tintindex": 0} for d in ("north", "south", "east", "west", "up", "down")}
-    z.writestr("assets/rctest/models/me/bone.json", J({"textures": {"0": "rctest:item/ruby", "particle": "rctest:item/ruby"},
+    z.writestr("assets/rctest/models/me/bone.json", J({"textures": {"0": "rctest:item/bonetex", "particle": "rctest:item/bonetex"},
         "elements": [{"from": [4, 0, 4], "to": [12, 8, 12], "faces": face()}, {"from": [6, 8, 6], "to": [10, 16, 10], "faces": face()}],
         "display": {"gui": {"rotation": [30, 45, 0]}}}))
     z.writestr("assets/rctest/items/bone.json", J({"model": {"type": "minecraft:model", "model": "rctest:me/bone",

@@ -45,6 +45,47 @@ pub struct NetState {
     pub tab_footer: String,
     /// Entités d'affichage (ModelEngine, hologrammes…) et montures.
     pub displays: crate::display::Tracker,
+    /// Barres de boss, dans l'ordre d'arrivée (comme le LinkedHashMap du jeu).
+    pub boss_bars: Vec<(uuid::Uuid, BossBar)>,
+    /// Message au-dessus de la hotbar et heure de réception.
+    pub action_bar: Option<(crate::rich::Line, std::time::Instant)>,
+    pub titles: Titles,
+}
+
+pub struct BossBar {
+    pub name: crate::rich::Line,
+    /// Progression affichée avant le dernier changement, cible et heure du changement
+    /// (le jeu glisse de l'une à l'autre en 100 ms).
+    pub from: f32,
+    pub to: f32,
+    pub set: std::time::Instant,
+    /// Couleur (0 rose … 6 blanc) et découpage (0 continu, 1-4 : 6, 10, 12, 20 crans).
+    pub color: u8,
+    pub overlay: u8,
+}
+
+impl BossBar {
+    pub fn progress(&self) -> f32 {
+        let t = (self.set.elapsed().as_secs_f32() / 0.1).clamp(0.0, 1.0);
+        self.from + (self.to - self.from) * t
+    }
+}
+
+/// Titre et sous-titre (durées en ticks, comme le jeu).
+pub struct Titles {
+    pub title: Option<crate::rich::Line>,
+    pub subtitle: Option<crate::rich::Line>,
+    pub fade_in: u32,
+    pub stay: u32,
+    pub fade_out: u32,
+    /// Début de l'affichage du titre en cours.
+    pub start: Option<std::time::Instant>,
+}
+
+impl Default for Titles {
+    fn default() -> Self {
+        Titles { title: None, subtitle: None, fade_in: 10, stay: 70, fade_out: 20, start: None }
+    }
 }
 
 /// Son demandé par le serveur : événement (ou état de bloc cassé), lieu ou entité source.
@@ -504,6 +545,10 @@ fn handle_event(st: &Shared, ev: Event) {
             let r = reason.map(|r| r.to_string()).unwrap_or_default();
             s.status = format!("Déconnecté : {r}");
             s.connected = false;
+            // comme Hud.onDisconnected du jeu (pas au changement de monde)
+            s.boss_bars.clear();
+            s.action_bar = None;
+            s.titles = Titles::default();
             push_chat(&mut s, format!("Déconnecté : {r}"));
         }
         Event::ConnectionFailed(e) => {
@@ -577,6 +622,29 @@ fn handle_event(st: &Shared, ev: Event) {
                 s.tab_header = t.header.to_string();
                 s.tab_footer = t.footer.to_string();
             }
+            ClientboundGamePacket::BossEvent(b) => boss_event(&mut s, b),
+            ClientboundGamePacket::SetActionBarText(t) => {
+                s.action_bar = Some((crate::rich::line(&t.text, 0xFFFFFF), std::time::Instant::now()));
+            }
+            ClientboundGamePacket::SetTitleText(t) => {
+                s.titles.title = Some(crate::rich::line(&t.text, 0xFFFFFF));
+                s.titles.start = Some(std::time::Instant::now());
+            }
+            ClientboundGamePacket::SetSubtitleText(t) => s.titles.subtitle = Some(crate::rich::line(&t.text, 0xFFFFFF)),
+            ClientboundGamePacket::SetTitlesAnimation(a) => {
+                let t = &mut s.titles;
+                (t.fade_in, t.stay, t.fade_out) = (a.fade_in, a.stay, a.fade_out);
+                if t.title.is_some() {
+                    t.start = Some(std::time::Instant::now());
+                }
+            }
+            ClientboundGamePacket::ClearTitles(c) => {
+                let t = &mut s.titles;
+                (t.title, t.subtitle, t.start) = (None, None, None);
+                if c.reset_times {
+                    *t = Titles::default();
+                }
+            }
             ClientboundGamePacket::ResourcePackPop(p) => {
                 s.pack_pops.push(p.id.map(|u| u.to_string()));
             }
@@ -594,6 +662,43 @@ fn handle_event(st: &Shared, ev: Event) {
             }
             _ => {}
         },
+        _ => {}
+    }
+}
+
+fn boss_event(s: &mut NetState, b: &azalea::protocol::packets::game::c_boss_event::ClientboundBossEvent) {
+    use azalea::protocol::packets::game::c_boss_event::Operation;
+    let now = std::time::Instant::now();
+    let pos = s.boss_bars.iter().position(|(id, _)| *id == b.id);
+    match (&b.operation, pos) {
+        (Operation::Add(a), _) => {
+            let bar = BossBar {
+                name: crate::rich::line(&a.name, 0xFFFFFF),
+                from: a.progress,
+                to: a.progress,
+                set: now,
+                color: a.style.color as u8,
+                overlay: a.style.overlay as u8,
+            };
+            match pos {
+                Some(i) => s.boss_bars[i].1 = bar,
+                None => s.boss_bars.push((b.id, bar)),
+            }
+        }
+        (Operation::Remove, Some(i)) => {
+            s.boss_bars.remove(i);
+        }
+        (Operation::UpdateProgress(p), Some(i)) => {
+            let bar = &mut s.boss_bars[i].1;
+            bar.from = bar.progress();
+            bar.to = *p;
+            bar.set = now;
+        }
+        (Operation::UpdateName(n), Some(i)) => s.boss_bars[i].1.name = crate::rich::line(n, 0xFFFFFF),
+        (Operation::UpdateStyle(st), Some(i)) => {
+            let bar = &mut s.boss_bars[i].1;
+            (bar.color, bar.overlay) = (st.color as u8, st.overlay as u8);
+        }
         _ => {}
     }
 }

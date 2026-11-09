@@ -756,6 +756,9 @@ impl Game {
                 self.ui_uploaded = false;
             }
             drop(icons);
+            if l.ui.sync_fonts() {
+                self.ui_uploaded = false;
+            }
             if !self.ui_uploaded {
                 r.set_ui_atlas(&l.ui.image);
                 self.ui_uploaded = true;
@@ -1746,6 +1749,79 @@ impl Game {
         }
     }
 
+    /// Barres de boss, titres et actionbar, placés comme dans le jeu (Hud, BossHealthOverlay).
+    fn draw_overlays(&self, ui: &mut Ui) {
+        let s = ui.scale;
+        let (gw, gh) = ((ui.width / s).ceil(), (ui.height / s).ceil());
+        let st = self.net.state.lock();
+        // Largeur d'un texte en pixels GUI, arrondie au-dessus comme Font.width.
+        let width = |ui: &Ui, l: &crate::rich::Line| (ui.rich_width(l, 8.0 * s) / s).ceil();
+        let fade = |t: f32| -> u8 { t.clamp(0.0, 255.0) as u8 };
+
+        // Actionbar : 60 ticks, fondu sur les 20 derniers.
+        if let Some((l, at)) = &st.action_bar {
+            let left = 60.0 - at.elapsed().as_secs_f32() * 20.0;
+            let a = fade(left * 255.0 / 20.0);
+            if a > 8 {
+                let w = width(ui, l);
+                ui.rich_alpha(l, (gw / 2.0 - w / 2.0) * s, (gh - 68.0 - 4.0) * s, 8.0 * s, a);
+            }
+        }
+        // Titre (×4) et sous-titre (×2) au centre.
+        let t = &st.titles;
+        if let (Some(title), Some(start)) = (&t.title, t.start) {
+            let total = (t.fade_in + t.stay + t.fade_out) as f32;
+            let left = total - start.elapsed().as_secs_f32() * 20.0;
+            if left > 0.0 {
+                let mut a = 255.0;
+                if left > (t.fade_out + t.stay) as f32 {
+                    a = (total - left) * 255.0 / t.fade_in.max(1) as f32;
+                }
+                if left <= t.fade_out as f32 {
+                    a = left * 255.0 / t.fade_out.max(1) as f32;
+                }
+                let a = fade(a);
+                if a > 8 {
+                    let (cx, cy) = (gw / 2.0 * s, gh / 2.0 * s);
+                    let w = width(ui, title);
+                    ui.rich_alpha(title, cx - w / 2.0 * 4.0 * s, cy - 10.0 * 4.0 * s, 32.0 * s, a);
+                    if let Some(sub) = &t.subtitle {
+                        let w = width(ui, sub);
+                        ui.rich_alpha(sub, cx - w / 2.0 * 2.0 * s, cy + 5.0 * 2.0 * s, 16.0 * s, a);
+                    }
+                }
+            }
+        }
+        // Barres de boss : 182×5 à partir de y = 12, nom 9 px au-dessus, 19 px d'écart.
+        const COLORS: [&str; 7] = ["pink", "blue", "red", "green", "yellow", "purple", "white"];
+        const NOTCHES: [&str; 4] = ["6", "10", "12", "20"];
+        let mut yo = 12.0;
+        for (_, b) in &st.boss_bars {
+            let x = (gw / 2.0).floor() - 91.0;
+            let r = Rect::new(x * s, yo * s, 182.0 * s, 5.0 * s);
+            let color = COLORS[(b.color as usize).min(6)];
+            let notch = (b.overlay as usize).checked_sub(1).and_then(|i| NOTCHES.get(i));
+            ui.sprite(&format!("boss_bar/{color}_background"), r, 0xFFFFFFFF);
+            if let Some(n) = notch {
+                ui.sprite(&format!("boss_bar/notched_{n}_background"), r, 0xFFFFFFFF);
+            }
+            let p = b.progress().clamp(0.0, 1.0);
+            let pw = if p > 0.0 { (p * 181.0).floor() + 1.0 } else { 0.0 };
+            if pw > 0.0 {
+                ui.sprite_part(&format!("boss_bar/{color}_progress"), r, pw / 182.0, 0xFFFFFFFF);
+                if let Some(n) = notch {
+                    ui.sprite_part(&format!("boss_bar/notched_{n}_progress"), r, pw / 182.0, 0xFFFFFFFF);
+                }
+            }
+            let w = width(ui, &b.name);
+            ui.rich(&b.name, ((gw / 2.0).floor() - (w / 2.0).floor()) * s, (yo - 9.0) * s, 8.0 * s);
+            yo += 19.0;
+            if yo >= gh / 3.0 {
+                break;
+            }
+        }
+    }
+
     fn draw_hud(&self, ui: &mut Ui, in_world: bool) {
         let (w, h, s) = (ui.width, ui.height, ui.scale);
         if !in_world {
@@ -1790,6 +1866,7 @@ impl Game {
         if let Some(client) = self.client() {
             self.draw_status(ui, &client, hb);
         }
+        self.draw_overlays(ui);
         // Chat (les 10 dernières lignes)
         let chat: Vec<crate::rich::Line> = self.net.state.lock().chat.iter().rev().take(10).cloned().collect();
         let line = 9.0 * s;
@@ -1908,6 +1985,7 @@ fn load_assets(data: &PathBuf, status: &Mutex<String>, rt: &tokio::runtime::Hand
         atlas.image.height(),
         t0.elapsed().as_secs_f32()
     );
+    let res = Arc::new(res);
     let ui = UiAtlas::build(&res, icons);
     let reg = BlockRegistry {
         baked,
@@ -1917,7 +1995,7 @@ fn load_assets(data: &PathBuf, status: &Mutex<String>, rt: &tokio::runtime::Hand
         foliage_map: res.read_png("minecraft/textures/colormap/foliage.png"),
         biomes: Default::default(),
     };
-    Ok(Loaded { reg: Arc::new(reg), res: Arc::new(res), ui })
+    Ok(Loaded { reg: Arc::new(reg), res, ui })
 }
 
 fn w_center(r: Rect) -> f32 {

@@ -4,7 +4,10 @@
 use crate::assets::{split_id, Resources};
 use crate::render::UiVertex;
 use image::RgbaImage;
+use crate::fonts::FontCache;
+use crate::hudshader::HudShader;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 #[derive(Clone, Copy)]
 pub struct Glyph {
@@ -23,6 +26,10 @@ pub struct UiAtlas {
     /// Avances des caractères sans dessin (provider « space », glyphes vides).
     spaces: HashMap<char, f32>,
     white: [f32; 4],
+    /// Polices des packs autres que `default`, chargées à la demande.
+    fonts: parking_lot::Mutex<FontCache>,
+    /// `text.vsh` du pack (HUD BetterHud), rejoué sur les sommets du texte.
+    hud: Option<HudShader>,
 }
 
 impl UiAtlas {
@@ -86,10 +93,11 @@ impl UiAtlas {
             );
         }
         let white = [0.5 / fw as f32, 0.5 / fh as f32, 2.0 / fw as f32, 2.0 / fh as f32];
-        UiAtlas { image, sprites: HashMap::new(), glyphs, spaces: HashMap::new(), white }
+        let fonts = parking_lot::Mutex::new(FontCache::new(None, (0, 0), (fw, fh), (0, 0)));
+        UiAtlas { image, sprites: HashMap::new(), glyphs, spaces: HashMap::new(), white, fonts, hud: None }
     }
 
-    pub fn build(res: &Resources, icons: Vec<(String, RgbaImage)>) -> UiAtlas {
+    pub fn build(res: &Arc<Resources>, icons: Vec<(String, RgbaImage)>) -> UiAtlas {
         let mut pieces: Vec<(String, RgbaImage)> = Vec::new();
         let mut white = RgbaImage::new(4, 4);
         white.pixels_mut().for_each(|p| *p = image::Rgba([255, 255, 255, 255]));
@@ -97,6 +105,14 @@ impl UiAtlas {
         for s in ["hud/crosshair", "hud/hotbar", "hud/hotbar_selection", "hud/heart/full", "hud/heart/container", "hud/heart/half", "hud/food_full", "hud/food_empty", "hud/food_half", "hud/experience_bar_background", "hud/experience_bar_progress", "hud/heart/hardcore_full", "widget/button", "widget/button_highlighted", "icon/ping_1", "icon/ping_2", "icon/ping_3", "icon/ping_4", "icon/ping_5", "icon/ping_unknown"] {
             if let Some(img) = res.read_png(&format!("minecraft/textures/gui/sprites/{s}.png")) {
                 pieces.push((s.to_string(), img));
+            }
+        }
+        for c in ["pink", "blue", "red", "green", "yellow", "purple", "white", "notched_6", "notched_10", "notched_12", "notched_20"] {
+            for part in ["background", "progress"] {
+                let name = format!("boss_bar/{c}_{part}");
+                if let Some(img) = res.read_png(&format!("minecraft/textures/gui/sprites/{name}.png")) {
+                    pieces.push((name, img));
+                }
             }
         }
         for t in crate::inv::TEXTURES {
@@ -211,6 +227,7 @@ impl UiAtlas {
         log::info!("police : {} planches, {} glyphes, {} espaces", sheets, glyph_pieces.len(), spaces.len());
 
         pieces.extend(icons);
+        pieces.push(("fontdyn".into(), RgbaImage::new(crate::fonts::REGION_W, crate::fonts::REGION_H)));
         // Rangement en étagères, des plus hautes aux plus basses (atlas compact, ≤ 2048).
         let width = 2048u32;
         let mut order: Vec<usize> = (0..pieces.len()).collect();
@@ -230,7 +247,7 @@ impl UiAtlas {
             x += img.width() + 1;
             shelf = shelf.max(img.height());
         }
-        let height = (y + shelf + 1).next_power_of_two();
+        let height = (y + shelf + 1).next_multiple_of(256);
         let mut image = RgbaImage::new(width, height);
         let (fw, fh) = (width as f32, height as f32);
         let mut sprites = HashMap::new();
@@ -250,14 +267,63 @@ impl UiAtlas {
                     w: wsrc as f32 * scale,
                     h: height,
                     y: (7 - ascent) as f32,
-                    advance: wsrc as f32 * scale + 1.0,
+                    advance: (0.5 + wsrc as f32 * scale).floor() + 1.0,
                 },
             );
         }
         let white = sprites["white"];
         let white = [white[0] + 0.5 / fw, white[1] + 0.5 / fh, white[0] + 2.0 / fw, white[1] + 2.0 / fh];
-        UiAtlas { image, sprites, glyphs, spaces, white }
+        let dynf = sprites["fontdyn"];
+        let origin = ((dynf[0] * fw).round() as u32, (dynf[1] * fh).round() as u32);
+        let fonts = FontCache::new(Some(res.clone()), origin, (width, height), (crate::fonts::REGION_W, crate::fonts::REGION_H));
+        let hud = res.read("minecraft/shaders/core/text.vsh").and_then(|b| HudShader::parse(&String::from_utf8_lossy(&b)));
+        UiAtlas { image, sprites, glyphs, spaces, white, fonts: parking_lot::Mutex::new(fonts), hud }
     }
+
+    /// Recopie dans l'image de l'atlas les glyphes rangés depuis la dernière fois ;
+    /// true s'il faut renvoyer l'atlas à la carte graphique.
+    pub fn sync_fonts(&mut self) -> bool {
+        let f = self.fonts.get_mut();
+        if !f.dirty {
+            return false;
+        }
+        f.dirty = false;
+        let (x, y) = f.origin();
+        image::imageops::replace(&mut self.image, &f.region, x as i64, y as i64);
+        true
+    }
+
+    /// Glyphe de `c` dans la police `font` (None = minecraft:default), avec repli sur
+    /// la police par défaut.
+    fn glyph(&self, font: Option<&Arc<str>>, c: char, draw: bool) -> G {
+        if let Some(f) = font {
+            if let Some(g) = self.fonts.lock().glyph(f, c, draw) {
+                return G { uv: g.uv, w: g.w, h: g.h, y: g.y, advance: g.advance };
+            }
+        }
+        if c == ' ' {
+            return G { uv: None, w: 0.0, h: 0.0, y: 0.0, advance: 4.0 };
+        }
+        if let Some(g) = self.glyphs.get(&c) {
+            return G { uv: Some(g.uv), w: g.w, h: g.h, y: g.y as f64, advance: g.advance };
+        }
+        // Caractères privés sans glyphe (polices de pack non chargées) : on ne laisse pas de trou.
+        let advance = match self.spaces.get(&c) {
+            Some(a) => *a,
+            None if ('\u{E000}'..='\u{F8FF}').contains(&c) => 0.0,
+            None => 6.0,
+        };
+        G { uv: None, w: 0.0, h: 0.0, y: 0.0, advance }
+    }
+}
+
+/// Glyphe résolu (police par défaut ou police de pack).
+struct G {
+    uv: Option<[f32; 4]>,
+    w: f32,
+    h: f32,
+    y: f64,
+    advance: f32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -278,6 +344,11 @@ impl Rect {
     pub fn center(&self) -> (f32, f32) {
         (self.x + self.w / 2.0, self.y + self.h / 2.0)
     }
+}
+
+/// Couleur d'ombre du jeu : la couleur au quart, même alpha.
+fn shadow_of(color: u32) -> u32 {
+    ((color >> 2) & 0x3F3F3F00) | (color & 0xFF)
 }
 
 pub fn rgba(c: u32) -> [u8; 4] {
@@ -371,68 +442,102 @@ impl<'a> Ui<'a> {
     }
 
     pub fn text_width(&self, s: &str, size: f32) -> f32 {
-        let k = size / 8.0;
-        s.chars().map(|c| self.advance(c)).sum::<f32>() * k
+        self.text_width_font(s, None, size)
     }
 
-    fn advance(&self, c: char) -> f32 {
-        if c == ' ' {
-            return 4.0;
-        }
-        if let Some(g) = self.atlas.glyphs.get(&c) {
-            return g.advance;
-        }
-        if let Some(a) = self.atlas.spaces.get(&c) {
-            return *a;
-        }
-        // Caractères privés sans glyphe (polices de pack non chargées) : on ne laisse pas de trou.
-        if ('\u{E000}'..='\u{F8FF}').contains(&c) {
-            0.0
-        } else {
-            6.0
-        }
+    pub fn text_width_font(&self, s: &str, font: Option<&Arc<str>>, size: f32) -> f32 {
+        let k = size / 8.0;
+        s.chars().map(|c| self.atlas.glyph(font, c, false).advance).sum::<f32>() * k
     }
 
     /// Texte à la police du jeu ; `size` = hauteur d'une ligne en pixels écran.
     pub fn text(&mut self, s: &str, x: f32, y: f32, size: f32, color: u32, shadow: bool) -> f32 {
+        let sh = if shadow { Some(shadow_of(color)) } else { None };
+        self.text_font(s, None, x, y, size, color, sh)
+    }
+
+    /// Texte dans une police donnée ; `shadow` = couleur RGBA de l'ombre.
+    pub fn text_font(&mut self, s: &str, font: Option<&Arc<str>>, x: f32, y: f32, size: f32, color: u32, shadow: Option<u32>) -> f32 {
         let k = size / 8.0;
-        if shadow {
-            let a = color & 0xFF;
-            let sc = ((color >> 2) & 0x3F3F3F00) | a;
-            self.text(s, x + k, y + k, size, sc, false);
+        if let Some(sc) = shadow {
+            if sc & 0xFF != 0 {
+                self.text_font(s, font, x + k, y + k, size, sc, None);
+            }
         }
         let mut cx = x;
         for c in s.chars() {
-            if let Some(g) = self.atlas.glyphs.get(&c).copied() {
-                self.quad(Rect::new(cx, y + g.y * k, g.w * k, g.h * k), g.uv, rgba(color));
-                cx += g.advance * k;
-            } else {
-                cx += self.advance(c) * k;
+            let g = self.atlas.glyph(font, c, true);
+            if let Some(uv) = g.uv {
+                self.glyph_quad(cx, y, k, &g, uv, color);
             }
+            cx += g.advance * k;
         }
         cx - x
+    }
+
+    /// Quad d'un glyphe, passé par le `text.vsh` du pack s'il y en a un (coordonnées GUI en f64).
+    fn glyph_quad(&mut self, x: f32, y: f32, k: f32, g: &G, uv: [f32; 4], color: u32) {
+        let Some(hud) = &self.atlas.hud else {
+            let top = y as f64 + g.y * k as f64;
+            self.quad(Rect::new(x, top as f32, g.w * k, g.h * k), uv, rgba(color));
+            return;
+        };
+        let s = self.scale as f64;
+        let m = k as f64 / s; // taille d'un pixel de police en pixels GUI
+        let (gx, gy) = (x as f64 / s, y as f64 / s + g.y * m);
+        let (gw, gh) = (g.w as f64 * m, g.h as f64 * m);
+        let ui = ((self.width as f64 / s).ceil(), (self.height as f64 / s).ceil());
+        let corners = [(gx, gy, uv[0], uv[1]), (gx, gy + gh, uv[0], uv[3]), (gx + gw, gy + gh, uv[2], uv[3]), (gx + gw, gy, uv[2], uv[1])];
+        let mut vs = [UiVertex { pos: [0.0; 2], uv: [0.0; 2], color: [0; 4] }; 4];
+        let mut visible = false;
+        for (v, (cx, cy, u, w)) in vs.iter_mut().zip(corners) {
+            let t = hud.apply(cx, cy, ui);
+            let mut c = rgba(color);
+            let a = c[3] as f64 / 255.0 * t.opacity;
+            // le fragment shader du jeu jette ce qui est sous 0,1 d'alpha
+            visible |= a >= 0.1;
+            c[3] = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+            *v = UiVertex { pos: [(t.x * s) as f32, (t.y * s) as f32], uv: [u, w], color: c };
+        }
+        if !visible {
+            return;
+        }
+        let b = self.verts.len() as u32;
+        self.verts.extend_from_slice(&vs);
+        self.idx.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
     }
 
     /// Largeur d'une ligne de texte riche (le gras avance d'un pixel de plus par caractère).
     pub fn rich_width(&self, l: &crate::rich::Line, size: f32) -> f32 {
         let k = size / 8.0;
-        l.iter().map(|s| self.text_width(&s.text, size) + if s.bold { s.text.chars().count() as f32 * k } else { 0.0 }).sum()
+        l.iter().map(|s| self.text_width_font(&s.text, s.font.as_ref(), size) + if s.bold { s.text.chars().count() as f32 * k } else { 0.0 }).sum()
     }
 
-    /// Ligne de texte riche (couleurs, gras), avec ombre comme dans le jeu.
+    /// Ligne de texte riche (couleurs, gras, polices), avec ombre comme dans le jeu.
     pub fn rich(&mut self, l: &crate::rich::Line, x: f32, y: f32, size: f32) -> f32 {
+        self.rich_alpha(l, x, y, size, 255)
+    }
+
+    /// Idem, avec une opacité (fondus des titres et de l'actionbar).
+    pub fn rich_alpha(&mut self, l: &crate::rich::Line, x: f32, y: f32, size: f32, alpha: u8) -> f32 {
         let k = size / 8.0;
         let mut cx = x;
         for s in l {
-            let col = (s.color << 8) | 0xFF;
+            let col = (s.color << 8) | alpha as u32;
+            // shadow_color est en ARGB ; alpha 0 = pas d'ombre
+            let sh = Some(match s.shadow {
+                Some(c) => (c << 8) | ((c >> 24) * alpha as u32 / 255),
+                None => shadow_of(col),
+            });
+            let font = s.font.clone();
             if s.bold {
                 for c in s.text.chars() {
                     let t = c.to_string();
-                    self.text(&t, cx + k, y, size, col, true);
-                    cx += self.text(&t, cx, y, size, col, true) + k;
+                    self.text_font(&t, font.as_ref(), cx + k, y, size, col, sh);
+                    cx += self.text_font(&t, font.as_ref(), cx, y, size, col, sh) + k;
                 }
             } else {
-                cx += self.text(&s.text, cx, y, size, col, true);
+                cx += self.text_font(&s.text, font.as_ref(), cx, y, size, col, sh);
             }
         }
         cx - x
