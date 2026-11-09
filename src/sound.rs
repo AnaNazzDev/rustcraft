@@ -236,7 +236,7 @@ where
             buf.resize(frames, [0.0; 2]);
             mix(&mut voices.lock(), &mut buf);
             for (frame, [l, r]) in data.chunks_mut(channels.max(1)).zip(buf.iter()) {
-                let (l, r) = (l.clamp(-1.0, 1.0), r.clamp(-1.0, 1.0));
+                let (l, r) = (soft_clip(*l), soft_clip(*r));
                 for (i, s) in frame.iter_mut().enumerate() {
                     let v = match (channels, i) {
                         (1, _) => (l + r) * 0.5,
@@ -252,6 +252,12 @@ where
         None,
     )?;
     Ok(stream)
+}
+
+/// Limiteur doux : linéaire jusqu'à 0,8, puis compression vers 1 (évite la saturation quand les sons s'empilent).
+fn soft_clip(x: f32) -> f32 {
+    let a = x.abs();
+    if a <= 0.8 { x } else { x.signum() * (0.8 + 0.2 * ((a - 0.8) / 0.2).tanh()) }
 }
 
 /// Additionne les voix (interpolation linéaire pour le changement de hauteur) et retire les finies.
