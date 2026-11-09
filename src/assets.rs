@@ -117,12 +117,19 @@ impl Resources {
     pub fn read(&self, path: &str) -> Option<Vec<u8>> {
         for p in &self.packs {
             let full = format!("{}assets/{}", p.prefix, path);
-            let mut z = p.zip.lock();
-            if let Ok(mut f) = z.by_name(&full) {
-                let mut v = Vec::with_capacity(f.size() as usize);
-                if f.read_to_end(&mut v).is_ok() {
-                    return Some(v);
-                }
+            let r = {
+                let mut z = p.zip.lock();
+                let x = match z.by_name(&full) {
+                    Ok(mut f) => {
+                        let mut v = Vec::with_capacity(f.size() as usize);
+                        f.read_to_end(&mut v).ok().map(|_| v)
+                    }
+                    Err(_) => None,
+                };
+                x
+            };
+            if r.is_some() {
+                return r;
             }
         }
         None

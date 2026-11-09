@@ -784,7 +784,7 @@ impl Game {
         ui.text(&ver, 2.0 * s, h - 10.0 * s, 8.0 * s, 0xFFFFFF90, true);
     }
 
-    fn draw_hud(&mut self, ui: &mut Ui, in_world: bool) {
+    fn draw_hud(&self, ui: &mut Ui, in_world: bool) {
         let (w, h, s) = (ui.width, ui.height, ui.scale);
         if !in_world {
             ui.tiled("dirt", Rect::new(0.0, 0.0, w, h), 32.0 * s, 0x404040FF);
