@@ -23,7 +23,12 @@ pub struct View {
 }
 
 /// Textures d'entités chargées dans l'atlas d'interface (nom → chemin).
-pub const TEXTURES: [(&str, &str); 7] = [
+pub const TEXTURES: [(&str, &str); 11] = [
+    ("entity/pig", "entity/pig/pig_temperate"),
+    ("entity/cow", "entity/cow/cow_temperate"),
+    ("entity/sheep", "entity/sheep/sheep"),
+    ("entity/sheep_wool", "entity/sheep/sheep_wool"),
+    ("entity/chicken", "entity/chicken/chicken_temperate"),
     ("entity/player", "entity/player/wide/steve"),
     ("entity/zombie", "entity/zombie/zombie"),
     ("entity/husk", "entity/zombie/husk"),
@@ -123,15 +128,122 @@ fn creeper(v: &View) -> Vec<Part> {
     ]
 }
 
+/// Boîte au format des modèles vanilla (axe Y vers le bas, sol à 24, avant vers -Z), relative au pivot.
+struct VBox {
+    from: [f32; 3],
+    size: [f32; 3],
+    uv: [f32; 2],
+    mirror: bool,
+    inflate: f32,
+}
+
+fn vb(from: [f32; 3], size: [f32; 3], uv: [f32; 2]) -> VBox {
+    VBox { from, size, uv, mirror: false, inflate: 0.0 }
+}
+
+/// Partie vanilla convertie dans notre repère (rotation de 180° autour de X : `xRot` reste identique).
+fn vpart(pivot: [f32; 3], rot_x: f32, boxes: Vec<VBox>) -> Part {
+    let [px, py, pz] = pivot;
+    let cubes = boxes
+        .into_iter()
+        .map(|b| Cube {
+            from: [px + b.from[0], 24.0 - (py + b.from[1] + b.size[1]), -(pz + b.from[2] + b.size[2])],
+            size: b.size,
+            uv: b.uv,
+            mirror: b.mirror,
+            inflate: b.inflate,
+        })
+        .collect();
+    Part { pivot: [px, 24.0 - py, -pz], rot_x, cubes }
+}
+
+const BODY_ROT: f32 = std::f32::consts::FRAC_PI_2;
+
+/// Quatre pattes (QuadrupedModel.createLegs) : `leg_size`, pivots en x, z arrière et z avant.
+fn quad_legs(v: &View, leg: f32, x: f32, zb: f32, zf: f32, mirror_left: bool, mirror_right: bool, inflate: f32, uv: [f32; 2]) -> Vec<Part> {
+    let s = (v.limb * 0.6662).cos() * 1.4 * v.limb_amount;
+    let b = |m: bool| vec![VBox { mirror: m, inflate, ..vb([-2.0, 0.0, -2.0], [4.0, leg, 4.0], uv) }];
+    vec![
+        vpart([-x, 24.0 - leg, zb], s, b(mirror_right)),
+        vpart([x, 24.0 - leg, zb], -s, b(mirror_left)),
+        vpart([-x, 24.0 - leg, zf], -s, b(mirror_right)),
+        vpart([x, 24.0 - leg, zf], s, b(mirror_left)),
+    ]
+}
+
+fn pig(v: &View) -> Vec<Part> {
+    let mut p = vec![
+        vpart([0.0, 12.0, -6.0], v.pitch.to_radians(), vec![vb([-4.0, -4.0, -8.0], [8.0, 8.0, 8.0], [0.0, 0.0]), vb([-2.0, 0.0, -9.0], [4.0, 3.0, 1.0], [16.0, 16.0])]),
+        vpart([0.0, 11.0, 2.0], BODY_ROT, vec![vb([-5.0, -10.0, -7.0], [10.0, 16.0, 8.0], [28.0, 8.0])]),
+    ];
+    p.extend(quad_legs(v, 6.0, 3.0, 7.0, -5.0, true, false, 0.0, [0.0, 16.0]));
+    p
+}
+
+fn cow(v: &View) -> Vec<Part> {
+    let mut p = vec![
+        vpart(
+            [0.0, 4.0, -8.0],
+            v.pitch.to_radians(),
+            vec![
+                vb([-4.0, -4.0, -6.0], [8.0, 8.0, 6.0], [0.0, 0.0]),
+                vb([-3.0, 1.0, -7.0], [6.0, 3.0, 1.0], [1.0, 33.0]),
+                vb([-5.0, -5.0, -5.0], [1.0, 3.0, 1.0], [22.0, 0.0]),
+                vb([4.0, -5.0, -5.0], [1.0, 3.0, 1.0], [22.0, 0.0]),
+            ],
+        ),
+        vpart([0.0, 5.0, 2.0], BODY_ROT, vec![vb([-6.0, -10.0, -7.0], [12.0, 18.0, 10.0], [18.0, 4.0]), vb([-2.0, 2.0, -8.0], [4.0, 6.0, 1.0], [52.0, 0.0])]),
+    ];
+    p.extend(quad_legs(v, 12.0, 4.0, 7.0, -5.0, true, false, 0.0, [0.0, 16.0]));
+    p
+}
+
+fn sheep(v: &View) -> Vec<Part> {
+    let mut p = vec![
+        vpart([0.0, 6.0, -8.0], v.pitch.to_radians(), vec![vb([-3.0, -4.0, -6.0], [6.0, 6.0, 8.0], [0.0, 0.0])]),
+        vpart([0.0, 5.0, 2.0], BODY_ROT, vec![vb([-4.0, -10.0, -7.0], [8.0, 16.0, 6.0], [28.0, 8.0])]),
+    ];
+    p.extend(quad_legs(v, 12.0, 3.0, 7.0, -5.0, false, true, 0.0, [0.0, 16.0]));
+    p
+}
+
+/// Laine du mouton (SheepFurModel), texture à part.
+fn sheep_wool(v: &View) -> Vec<Part> {
+    let s = (v.limb * 0.6662).cos() * 1.4 * v.limb_amount;
+    let leg = || vec![VBox { inflate: 0.5, ..vb([-2.0, 0.0, -2.0], [4.0, 6.0, 4.0], [0.0, 16.0]) }];
+    vec![
+        vpart([0.0, 6.0, -8.0], v.pitch.to_radians(), vec![VBox { inflate: 0.6, ..vb([-3.0, -4.0, -4.0], [6.0, 6.0, 6.0], [0.0, 0.0]) }]),
+        vpart([0.0, 5.0, 2.0], BODY_ROT, vec![VBox { inflate: 1.75, ..vb([-4.0, -10.0, -7.0], [8.0, 16.0, 6.0], [28.0, 8.0]) }]),
+        vpart([-3.0, 12.0, 7.0], s, leg()),
+        vpart([3.0, 12.0, 7.0], -s, leg()),
+        vpart([-3.0, 12.0, -5.0], -s, leg()),
+        vpart([3.0, 12.0, -5.0], s, leg()),
+    ]
+}
+
+fn chicken(v: &View) -> Vec<Part> {
+    let s = (v.limb * 0.6662).cos() * 1.4 * v.limb_amount;
+    let leg = || vec![vb([-1.0, 0.0, -3.0], [3.0, 5.0, 3.0], [26.0, 0.0])];
+    let head = vec![vb([-2.0, -6.0, -2.0], [4.0, 6.0, 3.0], [0.0, 0.0]), vb([-2.0, -4.0, -4.0], [4.0, 2.0, 2.0], [14.0, 0.0]), vb([-1.0, -2.0, -3.0], [2.0, 2.0, 2.0], [14.0, 4.0])];
+    vec![
+        vpart([0.0, 15.0, -4.0], v.pitch.to_radians(), head),
+        vpart([0.0, 16.0, 0.0], BODY_ROT, vec![vb([-3.0, -4.0, -3.0], [6.0, 8.0, 6.0], [0.0, 9.0])]),
+        vpart([-2.0, 19.0, 1.0], s, leg()),
+        vpart([1.0, 19.0, 1.0], -s, leg()),
+        vpart([-4.0, 13.0, 0.0], 0.0, vec![vb([0.0, 0.0, -3.0], [1.0, 4.0, 6.0], [24.0, 13.0])]),
+        vpart([4.0, 13.0, 0.0], 0.0, vec![vb([-1.0, 0.0, -3.0], [1.0, 4.0, 6.0], [24.0, 13.0])]),
+    ]
+}
+
 /// Ombrage par face, comme les blocs.
 const SHADE: [f32; 6] = [0.5, 1.0, 0.8, 0.8, 0.6, 0.6];
 
 /// Ajoute les sommets des entités (pour le pipeline opaque, atlas d'interface).
 pub fn build(views: &[View], atlas: &UiAtlas, out: &mut (Vec<Vertex>, Vec<u32>)) {
     for v in views {
-        let (tex, parts, tex_size) = match v.kind {
-            "player" => ("entity/player", humanoid(v, false, true, false), [64.0, 64.0]),
-            "zombie" | "husk" | "drowned" => (
+        let layers: Vec<(&str, Vec<Part>, [f32; 2])> = match v.kind {
+            "player" => vec![("entity/player", humanoid(v, false, true, false), [64.0, 64.0])],
+            "zombie" | "husk" | "drowned" => vec![(
                 match v.kind {
                     "husk" => "entity/husk",
                     "drowned" => "entity/drowned",
@@ -139,22 +251,34 @@ pub fn build(views: &[View], atlas: &UiAtlas, out: &mut (Vec<Vertex>, Vec<u32>))
                 },
                 humanoid(v, false, true, true),
                 [64.0, 64.0],
-            ),
-            "skeleton" | "stray" => (if v.kind == "stray" { "entity/stray" } else { "entity/skeleton" }, humanoid(v, true, false, false), [64.0, 32.0]),
-            "creeper" => ("entity/creeper", creeper(v), [64.0, 32.0]),
+            )],
+            "skeleton" | "stray" => vec![(if v.kind == "stray" { "entity/stray" } else { "entity/skeleton" }, humanoid(v, true, false, false), [64.0, 32.0])],
+            "creeper" => vec![("entity/creeper", creeper(v), [64.0, 32.0])],
+            "pig" => vec![("entity/pig", pig(v), [64.0, 64.0])],
+            "cow" => vec![("entity/cow", cow(v), [64.0, 64.0])],
+            "sheep" => vec![("entity/sheep", sheep(v), [64.0, 32.0]), ("entity/sheep_wool", sheep_wool(v), [64.0, 32.0])],
+            "chicken" => vec![("entity/chicken", chicken(v), [64.0, 32.0])],
             _ => {
                 generic_box(v, atlas, out);
                 continue;
             }
         };
-        let Some(uv) = atlas.uv(tex) else {
+        if layers.iter().any(|l| atlas.uv(l.0).is_none()) {
             generic_box(v, atlas, out);
             continue;
-        };
+        }
+        for (tex, parts, tex_size) in layers {
+            draw_parts(v, atlas.uv(tex).unwrap(), &parts, tex_size, out);
+        }
+    }
+}
+
+fn draw_parts(v: &View, uv: [f32; 4], parts: &[Part], tex_size: [f32; 2], out: &mut (Vec<Vertex>, Vec<u32>)) {
+    {
         let (du, dv) = ((uv[2] - uv[0]) / tex_size[0], (uv[3] - uv[1]) / tex_size[1]);
         let to_world = Mat4::from_translation(v.pos) * Mat4::from_rotation_y(-v.yaw.to_radians()) * Mat4::from_scale(Vec3::splat(1.0 / 16.0));
         let light = [v.light.0 * 17, v.light.1 * 17, 0, 0];
-        for part in &parts {
+        for part in parts {
             let pv = Vec3::from(part.pivot);
             let m = to_world * Mat4::from_translation(pv) * Mat4::from_rotation_x(part.rot_x) * Mat4::from_translation(-pv);
             for c in &part.cubes {
