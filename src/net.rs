@@ -252,19 +252,19 @@ fn handle_event(st: &Shared, ev: Event) {
                 }
             }
             ClientboundGamePacket::SetTime(t) => {
-                if std::env::var_os("RC_DEBUG").is_some() {
+                if std::env::var_os("RC_DEBUG").is_some() && !t.clock_updates.is_empty() {
                     eprintln!("[time] game={} clocks={:?}", t.game_time, t.clock_updates);
                 }
-                // L'horloge de l'Overworld a le plus petit identifiant ; sans horloge (Nether, End), pas de cycle.
-                s.day_time = t
-                    .clock_updates
-                    .iter()
-                    .min_by_key(|(k, _)| **k)
-                    .map(|(_, c)| (c.total_ticks, c.rate, std::time::Instant::now()));
+                // Le paquet périodique arrive sans horloge : on garde la dernière connue (elle avance d'elle-même).
+                // L'horloge de l'Overworld a le plus petit identifiant.
+                if let Some((_, c)) = t.clock_updates.iter().min_by_key(|(k, _)| **k) {
+                    s.day_time = Some((c.total_ticks, c.rate, std::time::Instant::now()));
+                }
             }
             ClientboundGamePacket::Respawn(_) | ClientboundGamePacket::Login(_) => {
                 crate::light::clear();
                 s.world_reset = true;
+                s.day_time = None;
             }
             _ => {}
         },
