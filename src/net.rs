@@ -62,11 +62,13 @@ pub type Shared = Arc<Mutex<NetState>>;
 /// À part de NetState : rempli depuis l'ECS, lu par l'interface.
 pub struct ConfigInfo {
     pub seen: Vec<&'static str>,
+    /// Paquets envoyés par nous pendant la connexion (login + configuration).
+    pub sent: Vec<&'static str>,
     /// Code de conduite envoyé par le serveur, en attente de la réponse du joueur.
     pub code_of_conduct: Option<String>,
 }
 
-pub static CONFIG: Mutex<ConfigInfo> = Mutex::new(ConfigInfo { seen: Vec::new(), code_of_conduct: None });
+pub static CONFIG: Mutex<ConfigInfo> = Mutex::new(ConfigInfo { seen: Vec::new(), sent: Vec::new(), code_of_conduct: None });
 
 #[derive(Serialize, Deserialize, Default)]
 struct AuthCache {
@@ -195,9 +197,11 @@ impl Net {
             };
             log::info!("{address} -> {}", resolved.socket);
             crate::diag::clear();
+            crate::diag::trace(true);
             {
                 let mut c = CONFIG.lock();
                 c.seen.clear();
+                c.sent.clear();
                 c.code_of_conduct = None;
             }
             {
@@ -321,14 +325,38 @@ impl Net {
                     }
                 };
                 let mut ecs = client.ecs.write();
-                let mut schedules = ecs.resource_mut::<Schedules>();
-                schedules.add_systems(Update, sys);
-                schedules.add_systems(Update, cfg_sys);
-                schedules.add_systems(Update, phase);
+                {
+                    let mut schedules = ecs.resource_mut::<Schedules>();
+                    schedules.add_systems(Update, sys);
+                    schedules.add_systems(Update, cfg_sys);
+                    schedules.add_systems(Update, phase);
+                }
+                // Ce qu'on envoie, pour voir qui attend qui si la connexion se bloque.
+                use azalea::ecs::prelude::On;
+                use azalea::packet::config::SendConfigPacketEvent;
+                use azalea::packet::login::SendLoginPacketEvent;
+                let sent = |name: &'static str| {
+                    let mut c = CONFIG.lock();
+                    c.sent.push(name);
+                    if c.sent.len() > 40 {
+                        c.sent.remove(0);
+                    }
+                };
+                ecs.add_observer(move |e: On<SendConfigPacketEvent>| {
+                    if e.sent_by == entity {
+                        sent(e.packet.name());
+                    }
+                });
+                ecs.add_observer(move |e: On<SendLoginPacketEvent>| {
+                    if e.sent_by == entity {
+                        sent(e.packet.name());
+                    }
+                });
             }
             while let Some(ev) = rx.recv().await {
                 handle_event(&st, ev);
             }
+            crate::diag::trace(false);
             let mut s = st.lock();
             s.connected = false;
             s.client = None;
@@ -373,7 +401,13 @@ fn stuck_message(phase: &str, sock: &str, err: Option<String>) -> String {
             let mut seen = CONFIG.lock().seen.clone();
             seen.dedup();
             let last = seen.iter().rev().take(6).rev().copied().collect::<Vec<_>>().join(", ");
-            format!("Connexion bloquée à l'étape « configuration » avec {sock}. Derniers paquets : {last}.{detail}")
+            let sent = CONFIG.lock().sent.join(", ");
+            let (recv_n, sent_n, lines) = crate::diag::trace_dump(8);
+            format!(
+                "Connexion bloquée à l'étape « configuration » avec {sock}. Derniers paquets : {last}.{detail}\n\
+                 Envoyés : {sent}\nPaquets bruts reçus {recv_n}, envoyés {sent_n}. Journal :\n{}",
+                lines.join("\n")
+            )
         }
         _ => format!("Connexion bloquée à l'étape « {phase} » avec {sock}.{detail}"),
     }
@@ -432,6 +466,7 @@ fn handle_event(st: &Shared, ev: Event) {
     let mut s = st.lock();
     match ev {
         Event::Login => {
+            crate::diag::trace(false);
             s.status = "Connecté".into();
         }
         Event::Spawn => {
