@@ -115,6 +115,10 @@ jobs:
           tail -3 build.log
           [ $code -eq 0 ] || exit $code
           cp $(ls target/debug/apk/*.apk | head -1) emu.apk
+      - name: Place disque
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift /usr/local/lib/node_modules /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h / | tail -1
       - name: KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
