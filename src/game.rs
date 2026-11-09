@@ -306,7 +306,7 @@ impl Game {
     /// Entités visibles (sauf soi), positions relatives à `anchor`, interpolées entre deux ticks.
     fn gather_entities(&mut self, anchor: Vec3) -> Vec<crate::entities::View> {
         use azalea::ecs::prelude::{Entity, With, Without};
-        use azalea::entity::{dimensions::EntityDimensions, Dead, EntityKindComponent, LocalEntity, LookDirection, Position};
+        use azalea::entity::{dimensions::EntityDimensions, metadata::ItemItem, Dead, EntityKindComponent, LocalEntity, LookDirection, Position};
         use azalea::world::WorldName;
         let Some(client) = self.client() else {
             self.ents.clear();
@@ -315,11 +315,11 @@ impl Game {
         let min_y = client.world().map(|w| w.read().chunks.min_y()).unwrap_or(-64);
         let mut ecs = client.ecs.write();
         let me = ecs.get::<WorldName>(client.entity).cloned();
-        let mut q = ecs.query_filtered::<(Entity, &Position, &EntityKindComponent, &LookDirection, &EntityDimensions, &WorldName), (Without<LocalEntity>, Without<Dead>, With<Position>)>();
+        let mut q = ecs.query_filtered::<(Entity, &Position, &EntityKindComponent, &LookDirection, &EntityDimensions, &WorldName, Option<&ItemItem>), (Without<LocalEntity>, Without<Dead>, With<Position>)>();
         let now = Instant::now();
         let mut seen = Vec::new();
         let mut out = Vec::new();
-        for (e, pos, kind, look, dims, world) in q.iter(&ecs) {
+        for (e, pos, kind, look, dims, world, item) in q.iter(&ecs) {
             if Some(world) != me.as_ref() {
                 continue;
             }
@@ -353,6 +353,8 @@ impl Game {
                 limb: tr.limb,
                 limb_amount: tr.amount,
                 light,
+                icon: item.filter(|i| !i.0.is_empty()).map(|i| format!("item:{}", i.0.kind().to_str())),
+                seed: (e.to_bits() & 0xFFFF) as f32 * 1.7,
             });
         }
         self.ents.retain(|e, _| seen.contains(e));

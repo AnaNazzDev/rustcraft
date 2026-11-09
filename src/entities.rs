@@ -20,6 +20,10 @@ pub struct View {
     pub limb_amount: f32,
     /// Lumière (ciel, bloc) 0..15.
     pub light: (u8, u8),
+    /// Objet au sol : nom de son icône dans l'atlas d'interface.
+    pub icon: Option<String>,
+    /// Décalage propre à l'entité (rotation des objets au sol).
+    pub seed: f32,
 }
 
 /// Textures d'entités chargées dans l'atlas d'interface (nom → chemin).
@@ -235,6 +239,26 @@ fn chicken(v: &View) -> Vec<Part> {
     ]
 }
 
+/// Objet au sol : son icône, qui tourne sur elle-même et flotte (comme le jeu, vue des deux côtés).
+fn dropped_item(v: &View, uv: [f32; 4], out: &mut (Vec<Vertex>, Vec<u32>)) {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let t = START.get_or_init(std::time::Instant::now).elapsed().as_secs_f32() * 20.0 + v.seed * 10.0;
+    let bob = (t / 10.0).sin() * 0.1 + 0.1;
+    let m = Mat4::from_translation(v.pos + Vec3::new(0.0, bob + 0.05, 0.0)) * Mat4::from_rotation_y(t / 20.0);
+    let h = 0.25;
+    let light = [v.light.0 * 17, v.light.1 * 17, 0, 0];
+    let quad = [Vec3::new(-h, 0.0, 0.0), Vec3::new(h, 0.0, 0.0), Vec3::new(h, 2.0 * h, 0.0), Vec3::new(-h, 2.0 * h, 0.0)];
+    let uvs = [[uv[0], uv[3]], [uv[2], uv[3]], [uv[2], uv[1]], [uv[0], uv[1]]];
+    for back in [false, true] {
+        let base = out.0.len() as u32;
+        for i in 0..4 {
+            let (p, u) = if back { (quad[3 - i], uvs[3 - i]) } else { (quad[i], uvs[i]) };
+            out.0.push(Vertex { pos: m.transform_point3(p).to_array(), uv: u, color: [255, 255, 255, 255], light });
+        }
+        out.1.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+}
+
 /// Ombrage par face, comme les blocs.
 const SHADE: [f32; 6] = [0.5, 1.0, 0.8, 0.8, 0.6, 0.6];
 
@@ -258,6 +282,12 @@ pub fn build(views: &[View], atlas: &UiAtlas, out: &mut (Vec<Vertex>, Vec<u32>))
             "cow" => vec![("entity/cow", cow(v), [64.0, 64.0])],
             "sheep" => vec![("entity/sheep", sheep(v), [64.0, 32.0]), ("entity/sheep_wool", sheep_wool(v), [64.0, 32.0])],
             "chicken" => vec![("entity/chicken", chicken(v), [64.0, 32.0])],
+            "item" => {
+                if let Some(uv) = v.icon.as_deref().and_then(|n| atlas.uv(n)) {
+                    dropped_item(v, uv, out);
+                }
+                continue;
+            }
             _ => {
                 generic_box(v, atlas, out);
                 continue;
