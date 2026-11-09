@@ -10,7 +10,7 @@ use crate::render::{Camera, Renderer};
 use crate::ui::{self, Rect, Ui, UiAtlas};
 use azalea::block::BlockState;
 use azalea::{SprintDirection, WalkDirection};
-use glam::Vec3;
+use glam::{Vec2, Vec3};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -115,6 +115,8 @@ pub struct Game {
     pos_prev: Vec3,
     pos_cur: Vec3,
     pos_time: Instant,
+    /// Suivi des autres entités : position interpolée et balancement des membres.
+    ents: HashMap<azalea::ecs::entity::Entity, EntTrack>,
     last_frame: Instant,
     fps: f32,
     sent_dir: (f32, f32),
@@ -202,6 +204,7 @@ impl Game {
             done_rx,
             pos_prev: Vec3::ZERO,
             pos_cur: Vec3::ZERO,
+            ents: HashMap::new(),
             pos_time: now,
             last_frame: now,
             fps: 0.0,
@@ -298,6 +301,63 @@ impl Game {
         let h = (c * 2.0 + 0.5).clamp(0.0, 1.0);
         let k = h * 0.94 + 0.06;
         [base[0] * k, base[1] * k, base[2] * k, sky_light * 0.95 + 0.05]
+    }
+
+    /// Entités visibles (sauf soi), positions relatives à `anchor`, interpolées entre deux ticks.
+    fn gather_entities(&mut self, anchor: Vec3) -> Vec<crate::entities::View> {
+        use azalea::ecs::prelude::{Entity, With, Without};
+        use azalea::entity::{dimensions::EntityDimensions, Dead, EntityKindComponent, LocalEntity, LookDirection, Position};
+        use azalea::registry::Registry;
+        use azalea::world::WorldName;
+        let Some(client) = self.client() else {
+            self.ents.clear();
+            return Vec::new();
+        };
+        let min_y = client.world().map(|w| w.read().chunks.min_y()).unwrap_or(-64);
+        let mut ecs = client.ecs.write();
+        let me = ecs.get::<WorldName>(client.entity).cloned();
+        let mut q = ecs.query_filtered::<(Entity, &Position, &EntityKindComponent, &LookDirection, &EntityDimensions, &WorldName), (Without<LocalEntity>, Without<Dead>, With<Position>)>();
+        let now = Instant::now();
+        let mut seen = Vec::new();
+        let mut out = Vec::new();
+        for (e, pos, kind, look, dims, world) in q.iter(&ecs) {
+            if Some(world) != me.as_ref() {
+                continue;
+            }
+            let p = Vec3::new(pos.x as f32, pos.y as f32, pos.z as f32);
+            if p.distance(self.pos_cur) > self.cfg.render_distance as f32 * 16.0 {
+                continue;
+            }
+            seen.push(e);
+            let tr = self.ents.entry(e).or_insert(EntTrack { prev: p, cur: p, at: now, limb: 0.0, amount: 0.0 });
+            if tr.cur != p {
+                let step = Vec2::new(p.x - tr.cur.x, p.z - tr.cur.z).length();
+                tr.prev = if tr.cur.distance(p) > 8.0 { p } else { tr.cur };
+                tr.cur = p;
+                tr.at = now;
+                // Comme le jeu : amplitude = vitesse × 4 (bornée), la phase avance d'autant.
+                tr.amount += ((step * 4.0).min(1.0) - tr.amount) * 0.4;
+                tr.limb += tr.amount;
+            } else if tr.at.elapsed().as_secs_f32() > 0.1 {
+                tr.amount *= 0.9;
+            }
+            let t = (tr.at.elapsed().as_secs_f32() / 0.05).min(1.0);
+            let ip = tr.prev.lerp(tr.cur, t);
+            let light = crate::light::at(ip.x.floor() as i32, (ip.y + 0.5).floor() as i32, ip.z.floor() as i32, min_y);
+            out.push(crate::entities::View {
+                kind: kind.0.to_str(),
+                pos: ip - anchor,
+                yaw: look.y_rot(),
+                pitch: look.x_rot(),
+                width: dims.width,
+                height: dims.height,
+                limb: tr.limb,
+                limb_amount: tr.amount,
+                light,
+            });
+        }
+        self.ents.retain(|e, _| seen.contains(e));
+        out
     }
 
     fn world_bounds(world: &azalea::world::World) -> (i32, i32) {
@@ -814,12 +874,16 @@ impl Game {
         let cam = Camera { eye, yaw: self.yaw, pitch: self.pitch, fov_deg: 70.0, far: (self.cfg.render_distance as f32 + 1.0) * 16.0 };
         let sky = self.sky_now();
 
+        let views = match self.anchor {
+            Some(a) if matches!(self.screen, Screen::Game | Screen::Chat | Screen::Pause | Screen::Inventory) => self.gather_entities(a),
+            _ => Vec::new(),
+        };
         let (w, h) = (r.size.0 as f32, r.size.1 as f32);
         let Some(loaded) = &self.loaded else {
             // Pas encore d'atlas d'interface : écran uni.
             let msg = self.loading.lock().clone();
             log::info!("{msg}");
-            return r.render(&cam, Vec3::ZERO, [0.1, 0.1, 0.12, 1.0], &[], (&[], &[]));
+            return r.render(&cam, Vec3::ZERO, [0.1, 0.1, 0.12, 1.0], &[], (&[], &[]), (&[], &[]));
         };
         let mut ui = Ui::new(&loaded.ui, w, h);
         let in_world = matches!(self.screen, Screen::Game | Screen::Chat | Screen::Pause | Screen::Inventory) && self.anchor.is_some();
@@ -859,7 +923,9 @@ impl Game {
         let verts = std::mem::take(&mut ui.verts);
         let idx = std::mem::take(&mut ui.idx);
         let celestial = if in_world { self.celestial(&loaded.ui, cam.far) } else { Vec::new() };
-        r.render(&cam, anchor, sky, &celestial, (&verts, &idx))
+        let mut ents = (Vec::new(), Vec::new());
+        crate::entities::build(&views, &loaded.ui, &mut ents);
+        r.render(&cam, anchor, sky, &celestial, (&ents.0, &ents.1), (&verts, &idx))
     }
 
     fn draw_field(&self, ui: &mut Ui, id: &str, label: &str, value: &str, r: Rect, focused: bool) {
@@ -1290,4 +1356,12 @@ fn stars() -> &'static [(Vec3, f32, f32)] {
         }
         out
     })
+}
+
+struct EntTrack {
+    prev: Vec3,
+    cur: Vec3,
+    at: Instant,
+    limb: f32,
+    amount: f32,
 }

@@ -49,6 +49,11 @@ impl UiAtlas {
                 pieces.push((format!("celestial/{t}"), img));
             }
         }
+        for (name, path) in crate::entities::TEXTURES {
+            if let Some(img) = res.read_png(&format!("minecraft/textures/{path}.png")) {
+                pieces.push((name.to_string(), img));
+            }
+        }
         if let Some(img) = res.read_png("minecraft/textures/gui/title/background/panorama_0.png") {
             pieces.push(("panorama".into(), image::imageops::resize(&img, 256, 256, image::imageops::FilterType::Triangle)));
         }

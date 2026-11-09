@@ -1,5 +1,6 @@
 pub mod assets;
 pub mod atlas;
+pub mod entities;
 pub mod game;
 pub mod inv;
 pub mod items;

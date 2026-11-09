@@ -247,6 +247,13 @@ fn handle_event(st: &Shared, ev: Event) {
                 crate::light::apply(c.x, c.z, &c.light_data);
             }
             ClientboundGamePacket::LightUpdate(l) => {
+                if std::env::var_os("RC_DEBUG").is_some() {
+                    let lit: usize = l.light_data.block_updates.iter().map(|a| a.iter().filter(|b| **b != 0).count()).sum();
+                    eprintln!(
+                        "[light] {} {} block_mask={:?} sky_mask={:?} block_arrays={} octets_non_nuls={lit}",
+                        l.x, l.z, l.light_data.block_y_mask, l.light_data.sky_y_mask, l.light_data.block_updates.len()
+                    );
+                }
                 for i in crate::light::apply(l.x, l.z, &l.light_data) {
                     s.light_dirty.push([l.x, i as i32, l.z]);
                 }

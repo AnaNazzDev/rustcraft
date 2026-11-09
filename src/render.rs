@@ -387,7 +387,7 @@ impl Renderer {
     /// Dessine une image. `anchor` : origine des coordonnées des sommets du monde.
     /// `celestial` : quads du soleil et de la lune (4 sommets chacun), positions relatives à l'œil,
     /// UV dans l'atlas d'interface.
-    pub fn render(&mut self, cam: &Camera, anchor: Vec3, sky: [f32; 4], celestial: &[Vertex], ui: (&[UiVertex], &[u32])) -> Option<image::RgbaImage> {
+    pub fn render(&mut self, cam: &Camera, anchor: Vec3, sky: [f32; 4], celestial: &[Vertex], ents: (&[Vertex], &[u32]), ui: (&[UiVertex], &[u32])) -> Option<image::RgbaImage> {
         let aspect = self.size.0 as f32 / self.size.1 as f32;
         let mut rel = Camera { eye: cam.eye - anchor, yaw: cam.yaw, pitch: cam.pitch, fov_deg: cam.fov_deg, far: cam.far };
         rel.far = cam.far;
@@ -499,6 +499,16 @@ impl Renderer {
                         pass.draw_indexed(0..l.count, 0, 0..1);
                         tris += l.count as u64 / 3;
                     }
+                }
+                // Entités : opaques, textures dans l'atlas d'interface.
+                if let (Some(uibg), false) = (&self.ui_bg, ents.1.is_empty()) {
+                    let vb = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(ents.0), usage: wgpu::BufferUsages::VERTEX });
+                    let ib = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(ents.1), usage: wgpu::BufferUsages::INDEX });
+                    pass.set_bind_group(1, uibg, &[]);
+                    pass.set_vertex_buffer(0, vb.slice(..));
+                    pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..ents.1.len() as u32, 0, 0..1);
+                    pass.set_bind_group(1, atlas, &[]);
                 }
                 pass.set_pipeline(&self.trans_pipe);
                 for (_, s, _) in visible.iter().rev() {

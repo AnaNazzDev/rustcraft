@@ -91,3 +91,14 @@ impl ChunkLight {
         (sky, block)
     }
 }
+
+/// Lumière (ciel, bloc) d'un bloc du monde ; `min_y` = bas du monde.
+pub fn at(x: i32, y: i32, z: i32, min_y: i32) -> (u8, u8) {
+    let st = STORE.read();
+    let Some(cl) = st.get(&[x.div_euclid(16), z.div_euclid(16)]) else { return (15, 0) };
+    let si = (y - min_y).div_euclid(16) + 1;
+    if si < 0 {
+        return (0, 0);
+    }
+    cl.get(si as usize, x.rem_euclid(16), y.rem_euclid(16), z.rem_euclid(16))
+}
