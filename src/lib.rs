@@ -129,8 +129,14 @@ impl ApplicationHandler for App {
                     }
                 }
             }
-            None => match pollster::block_on(Renderer::new(Target::Window(w.clone()))) {
-                Ok(r) => self.renderer = Some(r),
+            None => match {
+                log::info!("initialisation GPU…");
+                pollster::block_on(Renderer::new(Target::Window(w.clone())))
+            } {
+                Ok(r) => {
+                    log::info!("GPU prêt");
+                    self.renderer = Some(r)
+                }
                 Err(e) => log::error!("GPU indisponible : {e:#}"),
             },
         }
@@ -251,6 +257,7 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
         .external_data_path()
         .or_else(|| app.internal_data_path())
         .unwrap_or_else(|| PathBuf::from("/data/local/tmp/rustcraft"));
+    log::info!("démarrage {} : données dans {}", env!("CARGO_PKG_VERSION"), data.display());
     let event_loop = EventLoop::builder().with_android_app(app).build().expect("event loop");
     run(event_loop, data);
 }

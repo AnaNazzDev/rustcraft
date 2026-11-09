@@ -144,4 +144,4 @@ jobs:
           name: emu
           path: |
             emu-*.png
-            emu-log.txt
+            emu-*.txt
