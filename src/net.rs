@@ -170,14 +170,36 @@ impl Net {
                     }
                 },
             };
-            st.lock().status = format!("Connexion à {address}…");
-            let (client, mut rx) = match Client::join(account, address.as_str()).await {
+            st.lock().status = format!("Recherche de {address}…");
+            let resolved = match resolve(address.trim()).await {
+                Ok(r) => r,
+                Err(e) => {
+                    log::warn!("résolution de {address} : {e}");
+                    st.lock().status = e;
+                    return;
+                }
+            };
+            log::info!("{address} -> {}", resolved.socket);
+            st.lock().status = format!("Connexion à {address} ({})…", resolved.socket);
+            let (client, mut rx) = match Client::join(account, &resolved).await {
                 Ok(v) => v,
                 Err(e) => {
                     st.lock().status = format!("Adresse invalide : {e}");
                     return;
                 }
             };
+            // Si rien ne répond (pare-feu, mauvais port), on le dit au lieu de rester bloqué.
+            {
+                let st2 = st.clone();
+                let sock = resolved.socket;
+                tokio::task::spawn_local(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+                    let mut s = st2.lock();
+                    if s.status.starts_with("Connexion à") {
+                        s.status = format!("Pas de réponse de {sock} : serveur éteint, mauvais port ou pare-feu.");
+                    }
+                });
+            }
             {
                 let mut s = st.lock();
                 s.client = Some(client.clone());
@@ -216,6 +238,36 @@ impl Net {
         s.connected = false;
         s.world_reset = true;
     }
+}
+
+/// Résout l'adresse comme le jeu officiel : enregistrement SRV si le port n'est pas donné,
+/// puis A/AAAA. Le résolveur d'azalea (hickory) lit /etc/resolv.conf, absent sur Android :
+/// en secours on passe par le résolveur du système (getaddrinfo), en préférant l'IPv4.
+async fn resolve(address: &str) -> Result<azalea::protocol::address::ResolvedAddr, String> {
+    use azalea::protocol::address::{ResolvedAddr, ServerAddr};
+    use std::time::Duration;
+    if address.is_empty() {
+        return Err("Adresse vide".into());
+    }
+    let server = ServerAddr::try_from(address).map_err(|_| format!("Adresse invalide : « {address} » (forme attendue : hôte ou hôte:port)"))?;
+    let via_azalea = tokio::time::timeout(Duration::from_secs(6), ResolvedAddr::new(server.clone())).await;
+    match via_azalea {
+        Ok(Ok(r)) => return Ok(r),
+        Ok(Err(e)) => log::warn!("résolveur azalea : {e}"),
+        Err(_) => log::warn!("résolveur azalea : délai dépassé"),
+    }
+    let found = tokio::time::timeout(Duration::from_secs(10), tokio::net::lookup_host((server.host.as_str(), server.port)))
+        .await
+        .map_err(|_| format!("Impossible de trouver {} (DNS sans réponse)", server.host))?
+        .map_err(|e| format!("Impossible de trouver {} : {e}", server.host))?
+        .collect::<Vec<_>>();
+    let socket = found
+        .iter()
+        .find(|a| a.is_ipv4())
+        .or(found.first())
+        .copied()
+        .ok_or_else(|| format!("Aucune adresse IP pour {}", server.host))?;
+    Ok(ResolvedAddr { server, socket })
 }
 
 async fn microsoft_account(path: &PathBuf) -> anyhow::Result<Account> {
