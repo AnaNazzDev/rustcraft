@@ -65,13 +65,17 @@ jobs:
       - name: cargo-apk
         run: cargo install cargo-apk --locked 2>&1 | tail -2
       - name: Clé de signature
-        run: |
-          mkdir -p ~/.android
-          keytool -genkeypair -v -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US" > /dev/null 2>&1
+        env:
+          KS: ${{ secrets.APK_KEYSTORE_B64 }}
+        run: echo "$KS" | base64 -d > $RUNNER_TEMP/release.p12
       - name: APK
+        env:
+          KSP: ${{ secrets.APK_KEYSTORE_PASS }}
         run: |
           export ANDROID_HOME=$ANDROID_SDK_ROOT
           export ANDROID_NDK_ROOT=$ANDROID_NDK_LATEST_HOME
+          export CARGO_APK_RELEASE_KEYSTORE=$RUNNER_TEMP/release.p12
+          export CARGO_APK_RELEASE_KEYSTORE_PASSWORD="$KSP"
           set +e
           cargo apk build --release --lib > build.log 2>&1
           code=$?
