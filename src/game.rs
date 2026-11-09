@@ -154,7 +154,7 @@ impl Game {
                 };
                 let nb = {
                     let w = world.read();
-                    Neighborhood::gather(&w, key[0], key[1], key[2])
+                    Neighborhood::gather(&reg, &w, key[0], key[1], key[2])
                 };
                 let origin = Vec3::new(key[0] as f32, key[1] as f32, key[2] as f32) * 16.0 - anchor;
                 let mesh = nb.map(|nb| mesh_section(&reg, &nb, origin)).unwrap_or_default();
@@ -261,6 +261,9 @@ impl Game {
             )
         };
         if reset {
+            if let Some(l) = &self.loaded {
+                l.reg.reset_biomes();
+            }
             r.clear_sections();
             self.pending.clear();
             self.anchor = None;
@@ -748,7 +751,7 @@ impl Game {
         let top = if self.focus.is_some() && self.touch_mode { h * 0.04 } else { h * 0.12 };
         ui.text_centered("RUSTCRAFT", w / 2.0, top, 16.0 * s, 0xFFFFFFFF);
         ui.text_centered(&format!("Client Java {} en Rust", assets::MC_VERSION), w / 2.0, top + 20.0 * s, 8.0 * s, 0xFFFF55FF);
-        let fw = 220.0 * s;
+        let fw = 240.0 * s;
         let fh = 20.0 * s;
         let x = w / 2.0 - fw / 2.0;
         let mut y = top + 52.0 * s;
@@ -766,8 +769,8 @@ impl Game {
         let status = st.status.clone();
         drop(st);
         let half = (fw - 4.0 * s) / 2.0;
-        ui.button("join_ms", "Rejoindre (Microsoft)", Rect::new(x, y, half, fh), logged);
-        ui.button("join_offline", "Rejoindre (hors ligne)", Rect::new(x + half + 4.0 * s, y, half, fh), false);
+        ui.button("join_ms", "Jouer (Microsoft)", Rect::new(x, y, half, fh), logged);
+        ui.button("join_offline", "Jouer (hors ligne)", Rect::new(x + half + 4.0 * s, y, half, fh), false);
         y += fh + 4.0 * s;
         ui.button("ms", &ms_label, Rect::new(x, y, fw, fh), false);
         y += fh + 8.0 * s;
@@ -811,12 +814,15 @@ impl Game {
         // Chat (les 10 dernières lignes)
         let chat: Vec<String> = self.net.state.lock().chat.iter().rev().take(10).cloned().collect();
         let line = 9.0 * s;
-        let mut y = h - 40.0 * s;
-        for l in &chat {
+        // En tactile, le chat va en haut à gauche (comme Bedrock) pour ne pas passer sous la croix.
+        let top_chat = self.touch_mode;
+        let shown: Vec<&String> = if top_chat { chat.iter().take(6).rev().collect() } else { chat.iter().collect() };
+        let mut y = if top_chat { 14.0 * s } else { h - 40.0 * s };
+        for l in shown {
             let tw = ui.text_width(l, 8.0 * s);
             ui.fill(Rect::new(2.0 * s, y - s, tw + 4.0 * s, line), 0x00000070);
             ui.text(l, 4.0 * s, y, 8.0 * s, 0xFFFFFFFF, true);
-            y -= line;
+            y += if top_chat { line } else { -line };
         }
         if self.screen == Screen::Chat {
             let r = Rect::new(2.0 * s, h - 36.0 * s, w - 4.0 * s, 12.0 * s);
@@ -883,6 +889,13 @@ fn load_assets(data: &PathBuf, status: &Mutex<String>, rt: &tokio::runtime::Hand
         t0.elapsed().as_secs_f32()
     );
     let ui = UiAtlas::build(&res);
-    let reg = BlockRegistry { baked, atlas, fluid_tex: [0, 1] };
+    let reg = BlockRegistry {
+        baked,
+        atlas,
+        fluid_tex: [0, 1],
+        grass_map: res.read_png("minecraft/textures/colormap/grass.png"),
+        foliage_map: res.read_png("minecraft/textures/colormap/foliage.png"),
+        biomes: Default::default(),
+    };
     Ok(Loaded { reg: Arc::new(reg), ui })
 }

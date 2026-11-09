@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 azalea = { git = "https://github.com/azalea-rs/azalea", default-features = false, features = ["online-mode", "packet-event"] }
+simdnbt = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
 wgpu = "25"

@@ -3,7 +3,7 @@
 use crate::atlas::Atlas;
 use crate::models::{Baked, Tint, DIRS};
 use azalea::block::BlockState;
-use azalea::core::position::{ChunkBlockPos, ChunkPos};
+use azalea::core::position::{ChunkBiomePos, ChunkBlockPos, ChunkPos};
 use azalea::world::World;
 use bytemuck::{Pod, Zeroable};
 use glam::{IVec3, Vec2, Vec3};
@@ -28,6 +28,11 @@ pub struct BlockRegistry {
     pub baked: Vec<Baked>,
     pub atlas: Atlas,
     pub fluid_tex: [u32; 2],
+    /// textures/colormap/grass.png et foliage.png (256x256)
+    pub grass_map: Option<image::RgbaImage>,
+    pub foliage_map: Option<image::RgbaImage>,
+    /// Couleurs par biome (indice = identifiant réseau), calculées au premier besoin.
+    pub biomes: parking_lot::Mutex<Option<Arc<Vec<BiomeTint>>>>,
 }
 
 impl BlockRegistry {
@@ -35,33 +40,108 @@ impl BlockRegistry {
     pub fn get(&self, s: BlockState) -> &Baked {
         &self.baked[s.id() as usize]
     }
+
+    /// Table des teintes de biome, construite depuis le registre envoyé par le serveur.
+    pub fn biome_table(&self, world: &World) -> Arc<Vec<BiomeTint>> {
+        let mut g = self.biomes.lock();
+        if let Some(t) = g.as_ref() {
+            return t.clone();
+        }
+        let key = azalea::Identifier::new("minecraft:worldgen/biome");
+        let Some(reg) = world.registries.extra.get(&key) else {
+            return Arc::new(Vec::new());
+        };
+        let t: Vec<BiomeTint> = reg.map.values().map(|b| self.biome_tint(b)).collect();
+        let t = Arc::new(t);
+        if !t.is_empty() {
+            *g = Some(t.clone());
+        }
+        t
+    }
+
+    pub fn reset_biomes(&self) {
+        *self.biomes.lock() = None;
+    }
+
+    fn biome_tint(&self, b: &simdnbt::owned::NbtCompound) -> BiomeTint {
+        let temp = b.float("temperature").unwrap_or(0.8);
+        let down = b.float("downfall").unwrap_or(0.4);
+        let fx = b.compound("effects");
+        let col = |name: &str| -> Option<u32> {
+            let t = fx?.get(name)?;
+            if let Some(i) = t.int() {
+                return Some(i as u32 & 0xFFFFFF);
+            }
+            let s = t.string()?.to_str();
+            u32::from_str_radix(s.trim_start_matches('#'), 16).ok()
+        };
+        let modifier = fx.and_then(|f| f.string("grass_color_modifier")).map(|s| s.to_str().into_owned());
+        let sample = |map: &Option<image::RgbaImage>, def: u32| -> u32 {
+            let Some(m) = map else { return def };
+            let t = temp.clamp(0.0, 1.0);
+            let d = down.clamp(0.0, 1.0) * t;
+            let x = (((1.0 - t) * 255.0) as u32).min(m.width() - 1);
+            let y = (((1.0 - d) * 255.0) as u32).min(m.height() - 1);
+            let p = m.get_pixel(x, y).0;
+            (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32
+        };
+        let mut grass = col("grass_color").unwrap_or_else(|| sample(&self.grass_map, 0x91BD59));
+        match modifier.as_deref() {
+            Some("dark_forest") => grass = ((grass & 0xFEFEFE) + 0x28340A) >> 1,
+            // le vrai marais alterne deux teintes selon un bruit ; on garde la plus fréquente
+            Some("swamp") => grass = 0x6A7039,
+            _ => {}
+        }
+        let foliage = col("foliage_color").unwrap_or_else(|| sample(&self.foliage_map, 0x77AB2F));
+        let water = col("water_color").unwrap_or(0x3F76E4);
+        BiomeTint { grass: rgb(grass), foliage: rgb(foliage), water: rgb(water) }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct BiomeTint {
+    pub grass: [f32; 3],
+    pub foliage: [f32; 3],
+    pub water: [f32; 3],
+}
+
+impl Default for BiomeTint {
+    fn default() -> Self {
+        BiomeTint { grass: rgb(0x91BD59), foliage: rgb(0x77AB2F), water: rgb(0x3F76E4) }
+    }
+}
+
+fn rgb(c: u32) -> [f32; 3] {
+    [((c >> 16) & 255) as f32 / 255.0, ((c >> 8) & 255) as f32 / 255.0, (c & 255) as f32 / 255.0]
 }
 
 const SHADE: [f32; 6] = [0.5, 1.0, 0.8, 0.8, 0.6, 0.6];
 const AO: [f32; 4] = [0.45, 0.62, 0.8, 1.0];
 
-fn tint_color(t: Tint) -> [f32; 3] {
-    let c = match t {
-        Tint::None => return [1.0, 1.0, 1.0],
-        Tint::Grass => 0x91BD59,
-        Tint::Foliage => 0x77AB2F,
-        Tint::Birch => 0x80A755,
-        Tint::Spruce => 0x619961,
-        Tint::Water => 0x3F76E4,
-    };
-    [((c >> 16) & 255) as f32 / 255.0, ((c >> 8) & 255) as f32 / 255.0, (c & 255) as f32 / 255.0]
+fn tint_color(nb: &Neighborhood, t: Tint, x: i32, z: i32) -> [f32; 3] {
+    let c = nb.tints[(z * 16 + x) as usize];
+    match t {
+        Tint::None => [1.0, 1.0, 1.0],
+        Tint::Grass => c.grass,
+        Tint::Foliage => c.foliage,
+        Tint::Birch => rgb(0x80A755),
+        Tint::Spruce => rgb(0x619961),
+        Tint::Water => c.water,
+    }
 }
 
 /// Copie des états de bloc d'une section + une bordure d'un bloc.
 pub struct Neighborhood {
     states: Vec<u16>,
+    /// Teintes de biome lissées (fondu 5x5 comme le jeu), par colonne de la section.
+    tints: Vec<BiomeTint>,
 }
 
 const P: i32 = 18;
 
 impl Neighborhood {
     /// Renvoie None si la section est entièrement vide (rien à mailler).
-    pub fn gather(world: &World, cx: i32, sy: i32, cz: i32) -> Option<Neighborhood> {
+    pub fn gather(reg: &BlockRegistry, world: &World, cx: i32, sy: i32, cz: i32) -> Option<Neighborhood> {
         let min_y = world.chunks.min_y();
         let height = world.chunks.height() as i32;
         let mut chunks: [[Option<Arc<parking_lot::RwLock<azalea::world::Chunk>>>; 3]; 3] = Default::default();
@@ -101,7 +181,42 @@ impl Neighborhood {
                 }
             }
         }
-        Some(Neighborhood { states })
+        // Teintes : biome de chaque colonne sur 20x20 (bordure de 2), au milieu de la section, puis moyenne 5x5.
+        let table = reg.biome_table(world);
+        let mid_y = (base_y + 8).clamp(min_y, min_y + height - 1);
+        let mut raw = vec![BiomeTint::default(); 20 * 20];
+        for z in -2..18 {
+            for x in -2..18 {
+                let (dx, lx) = (((x + 16) / 16) as usize, (x + 16) % 16);
+                let (dz, lz) = (((z + 16) / 16) as usize, (z + 16) % 16);
+                let Some(ch) = &guards[dx][dz] else { continue };
+                let bp = ChunkBlockPos { x: lx as u8, y: mid_y, z: lz as u8 };
+                if let Some(b) = ch.get_biome(ChunkBiomePos::from(&bp), min_y) {
+                    if let Some(t) = table.get(u32::from(b) as usize) {
+                        raw[((z + 2) * 20 + x + 2) as usize] = *t;
+                    }
+                }
+            }
+        }
+        let mut tints = vec![BiomeTint::default(); 256];
+        for z in 0..16 {
+            for x in 0..16 {
+                let mut acc = [[0f32; 3]; 3];
+                for oz in 0..5 {
+                    for ox in 0..5 {
+                        let t = &raw[((z + oz) * 20 + x + ox) as usize];
+                        for i in 0..3 {
+                            acc[0][i] += t.grass[i];
+                            acc[1][i] += t.foliage[i];
+                            acc[2][i] += t.water[i];
+                        }
+                    }
+                }
+                let f = |a: [f32; 3]| a.map(|v| v / 25.0);
+                tints[(z * 16 + x) as usize] = BiomeTint { grass: f(acc[0]), foliage: f(acc[1]), water: f(acc[2]) };
+            }
+        }
+        Some(Neighborhood { states, tints })
     }
 
     #[inline]
@@ -140,7 +255,7 @@ pub fn mesh_section(reg: &BlockRegistry, nb: &Neighborhood, origin: Vec3) -> Mes
                         }
                     }
                     let shade = if q.shade { SHADE[q.normal] } else { 1.0 };
-                    let tint = tint_color(q.tint);
+                    let tint = tint_color(nb, q.tint, x, z);
                     let (uv0, uvs) = reg.atlas.rect(q.tex);
                     let normal = IVec3::from(DIRS[q.normal]);
                     let mut colors = [[0u8; 4]; 4];
@@ -228,7 +343,7 @@ fn mesh_fluid(reg: &BlockRegistry, nb: &Neighborhood, p: IVec3, bpos: Vec3, b: &
     };
     let tex = reg.fluid_tex[(b.fluid - 1) as usize];
     let (uv0, uvs) = reg.atlas.rect(tex);
-    let tint = if b.fluid == 1 { tint_color(Tint::Water) } else { [1.0; 3] };
+    let tint = if b.fluid == 1 { tint_color(nb, Tint::Water, p.x, p.z) } else { [1.0; 3] };
     let target = if b.fluid == 1 { &mut out.translucent } else { &mut out.solid };
     let v = Vec3::new;
     let faces: [(usize, [Vec3; 4]); 6] = [

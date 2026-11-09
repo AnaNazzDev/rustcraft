@@ -118,7 +118,7 @@ impl Renderer {
         let (format, config) = match &surface {
             Some(s) => {
                 let caps = s.get_capabilities(&adapter);
-                let format = caps.formats.iter().copied().find(|f| f.is_srgb()).unwrap_or(caps.formats[0]);
+                let format = caps.formats.iter().copied().find(|f| !f.is_srgb()).unwrap_or(caps.formats[0]);
                 let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Fifo) { wgpu::PresentMode::Fifo } else { caps.present_modes[0] };
                 let config = wgpu::SurfaceConfiguration {
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -133,7 +133,7 @@ impl Renderer {
                 s.configure(&device, &config);
                 (format, Some(config))
             }
-            None => (wgpu::TextureFormat::Rgba8UnormSrgb, None),
+            None => (wgpu::TextureFormat::Rgba8Unorm, None),
         };
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -314,7 +314,7 @@ impl Renderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
@@ -394,7 +394,7 @@ impl Renderer {
                 vp: vp.to_cols_array_2d(),
                 eye: rel.eye.extend(1.0).to_array(),
                 fog_color: [sky[0], sky[1], sky[2], 1.0],
-                fog: [fog_end * 0.75, fog_end, 0.0, 0.0],
+                fog: [fog_end - (fog_end / 10.0).clamp(4.0, 64.0), fog_end, 0.0, 0.0],
             }),
         );
         self.queue.write_buffer(&self.screen_buf, 0, bytemuck::cast_slice(&[self.size.0 as f32, self.size.1 as f32, 0.0, 0.0]));
