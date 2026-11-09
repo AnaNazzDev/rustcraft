@@ -258,7 +258,8 @@ impl Net {
                     } else {
                         return;
                     };
-                    let mut s = st3.lock();
+                    // try_lock : le jeu peut tenir NetState en lisant l'ECS ; attendre ici bloquerait tout.
+                    let Some(mut s) = st3.try_lock() else { return };
                     if s.phase != phase && s.status.starts_with("Connexion à") {
                         s.phase = phase;
                         if let Some(i) = s.status.rfind(')') {
