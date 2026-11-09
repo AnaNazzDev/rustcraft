@@ -45,6 +45,13 @@ with zipfile.ZipFile(buf, "w") as z:
              "value": '{PublicBukkitValues: {"items:rarity": "common"}}',
              "on_true": {"type": "minecraft:model", "model": "rctest:item/frame"}, "on_false": {"type": "minecraft:empty"}},
             ruby_model]}}], "fallback": ruby_model}}))
+    # Os façon ModelEngine : item_model -> modèle à éléments (0..16), teinte custom_model_data.
+    face = lambda: {d: {"uv": [0, 0, 16, 16], "texture": "#0", "tintindex": 0} for d in ("north", "south", "east", "west", "up", "down")}
+    z.writestr("assets/rctest/models/me/bone.json", J({"textures": {"0": "rctest:item/ruby", "particle": "rctest:item/ruby"},
+        "elements": [{"from": [4, 0, 4], "to": [12, 8, 12], "faces": face()}, {"from": [6, 8, 6], "to": [10, 16, 10], "faces": face()}],
+        "display": {"gui": {"rotation": [30, 45, 0]}}}))
+    z.writestr("assets/rctest/items/bone.json", J({"model": {"type": "minecraft:model", "model": "rctest:me/bone",
+        "tints": [{"type": "minecraft:custom_model_data", "index": 0, "default": 16777215}]}}))
 open("pack-www/pack.zip", "wb").write(buf.getvalue())
 open("pack-www/sha1", "w").write(hashlib.sha1(buf.getvalue()).hexdigest())
 K
