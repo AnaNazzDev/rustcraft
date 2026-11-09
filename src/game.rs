@@ -235,15 +235,62 @@ impl Game {
     // ------------------------------------------------------------------
 
     /// Ciel et lumière du jour d'après l'heure du serveur (formules du jeu) : [r, g, b, lumière du ciel].
-    fn sky_now(&self) -> [f32; 4] {
-        let base = [0.47f32, 0.65, 1.0];
-        let Some((ticks, rate, at)) = self.net.state.lock().day_time else {
-            return [base[0], base[1], base[2], 1.0];
-        };
+    /// Heure du jour (ticks) et angle céleste du jeu (0 = midi, 0,5 = minuit).
+    fn day_now(&self) -> Option<(f64, f32)> {
+        let (ticks, rate, at) = self.net.state.lock().day_time?;
         let t = ticks as f64 + at.elapsed().as_secs_f64() * 20.0 * rate as f64;
         let d = (t / 24000.0 - 0.25).rem_euclid(1.0);
         let e = 0.5 - (d * std::f64::consts::PI).cos() / 2.0;
-        let angle = ((d * 2.0 + e) / 3.0) as f32;
+        Some((t, ((d * 2.0 + e) / 3.0) as f32))
+    }
+
+    /// Soleil et lune (comme le jeu : soleil de 30 et lune de 20 à 100 blocs, la lune change de phase chaque nuit).
+    fn celestial(&self, atlas: &crate::ui::UiAtlas, far: f32) -> Vec<crate::mesh::Vertex> {
+        let Some((t, angle)) = self.day_now() else { return Vec::new() };
+        let a = angle * std::f32::consts::TAU;
+        // Le soleil se lève à l'est (+X) et passe au zénith à midi.
+        let dir = Vec3::new(-a.sin(), a.cos(), 0.0);
+        let side = Vec3::new(a.cos(), a.sin(), 0.0);
+        let dist = (far * 0.5).min(100.0);
+        let phase = ((t / 24000.0).floor() as i64).rem_euclid(8) as usize;
+        let moons = ["full_moon", "waning_gibbous", "third_quarter", "waning_crescent", "new_moon", "waxing_crescent", "first_quarter", "waxing_gibbous"];
+        let mut out = Vec::new();
+        // Étoiles (1500, comme le jeu), visibles la nuit, tournant avec le ciel.
+        let star = ((1.0 - (a.cos() * 2.0 + 0.25)).clamp(0.0, 1.0)).powi(2) * 0.5;
+        if let (true, Some(uv)) = (star > 0.0, atlas.uv("white")) {
+            let al = (star * 255.0) as u8;
+            let (ca, sa) = (a.cos(), a.sin());
+            let rot = |v: Vec3| Vec3::new(v.x * ca - v.y * sa, v.x * sa + v.y * ca, v.z);
+            for &(d, size, spin) in stars() {
+                let u = rot(d.any_orthonormal_vector());
+                let w = rot(d).cross(u);
+                let (u, w) = (u * spin.cos() + w * spin.sin(), w * spin.cos() - u * spin.sin());
+                let k = size * dist / 100.0;
+                let c = rot(d) * dist;
+                for q in [c - u * k - w * k, c + u * k - w * k, c + u * k + w * k, c - u * k + w * k] {
+                    out.push(crate::mesh::Vertex { pos: q.to_array(), uv: [(uv[0] + uv[2]) / 2.0, (uv[1] + uv[3]) / 2.0], color: [255, 255, 255, al], light: [0; 4] });
+                }
+            }
+        }
+        for (name, d, size) in [("celestial/sun".to_string(), dir, 30.0), (format!("celestial/moon/{}", moons[phase]), -dir, 20.0)] {
+            let Some(uv) = atlas.uv(&name) else { continue };
+            let k = dist / 100.0 * size;
+            let c = d * dist;
+            let (s, z) = (side * k, Vec3::Z * k);
+            let corners = [c - s - z, c + s - z, c + s + z, c - s + z];
+            let uvs = [[uv[0], uv[1]], [uv[2], uv[1]], [uv[2], uv[3]], [uv[0], uv[3]]];
+            for i in 0..4 {
+                out.push(crate::mesh::Vertex { pos: corners[i].to_array(), uv: uvs[i], color: [255; 4], light: [0; 4] });
+            }
+        }
+        out
+    }
+
+    fn sky_now(&self) -> [f32; 4] {
+        let base = [0.47f32, 0.65, 1.0];
+        let Some((_, angle)) = self.day_now() else {
+            return [base[0], base[1], base[2], 1.0];
+        };
         let c = (angle * std::f32::consts::TAU).cos();
         // Assombrissement du ciel (getSkyDarken) et couleur du ciel (getSkyColor).
         let dark = (c * 2.0 + 0.2).clamp(0.0, 1.0);
@@ -772,7 +819,7 @@ impl Game {
             // Pas encore d'atlas d'interface : écran uni.
             let msg = self.loading.lock().clone();
             log::info!("{msg}");
-            return r.render(&cam, Vec3::ZERO, [0.1, 0.1, 0.12, 1.0], (&[], &[]));
+            return r.render(&cam, Vec3::ZERO, [0.1, 0.1, 0.12, 1.0], &[], (&[], &[]));
         };
         let mut ui = Ui::new(&loaded.ui, w, h);
         let in_world = matches!(self.screen, Screen::Game | Screen::Chat | Screen::Pause | Screen::Inventory) && self.anchor.is_some();
@@ -811,7 +858,8 @@ impl Game {
         }
         let verts = std::mem::take(&mut ui.verts);
         let idx = std::mem::take(&mut ui.idx);
-        r.render(&cam, anchor, sky, (&verts, &idx))
+        let celestial = if in_world { self.celestial(&loaded.ui, cam.far) } else { Vec::new() };
+        r.render(&cam, anchor, sky, &celestial, (&verts, &idx))
     }
 
     fn draw_field(&self, ui: &mut Ui, id: &str, label: &str, value: &str, r: Rect, focused: bool) {
@@ -1219,4 +1267,27 @@ fn item_label(id: &str) -> String {
         Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
         None => String::new(),
     }
+}
+
+/// Positions des étoiles (directions unitaires), taille et rotation, tirées une fois pour toutes.
+fn stars() -> &'static [(Vec3, f32, f32)] {
+    static STARS: std::sync::OnceLock<Vec<(Vec3, f32, f32)>> = std::sync::OnceLock::new();
+    STARS.get_or_init(|| {
+        let mut seed: u64 = 10842;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 40) as f32) / (1u64 << 24) as f32
+        };
+        let mut out = Vec::new();
+        while out.len() < 1500 {
+            let v = Vec3::new(rnd() * 2.0 - 1.0, rnd() * 2.0 - 1.0, rnd() * 2.0 - 1.0);
+            let size = 0.15 + rnd() * 0.1;
+            let spin = rnd() * std::f32::consts::TAU;
+            let l = v.length_squared();
+            if l > 0.01 && l < 1.0 {
+                out.push((v.normalize(), size, spin));
+            }
+        }
+        out
+    })
 }

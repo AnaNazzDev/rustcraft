@@ -328,8 +328,10 @@ fn vertex_ao(nb: &Neighborhood, full: &impl Fn(BlockState) -> bool, p: IVec3, n:
         return (1.0, unpack(nb.light_at(p)));
     }
     let base = p + n;
+    // Face collée à un bloc plein (herbes en croix, faces non masquées) : on prend la lumière du bloc lui-même.
+    let c = if full(nb.at(base)) { nb.light_at(p) } else { nb.light_at(base) };
     if !shade {
-        return (1.0, unpack(nb.light_at(base)));
+        return (1.0, unpack(c));
     }
     let (a1, a2) = match axis {
         0 => (1, 2),
@@ -347,7 +349,6 @@ fn vertex_ao(nb: &Neighborhood, full: &impl Fn(BlockState) -> bool, p: IVec3, n:
     let oc = full(nb.at(base + t1 + t2));
     let level = if o1 && o2 { 0 } else { 3 - (o1 as usize + o2 as usize + oc as usize) };
     // Lumière : moyenne des 4 blocs autour du sommet ; un bloc plein (lumière 0) prend la valeur du centre.
-    let c = nb.light_at(base);
     let pick = |q: IVec3| {
         let l = nb.light_at(q);
         if l == 0 { c } else { l }

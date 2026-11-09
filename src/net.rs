@@ -252,6 +252,9 @@ fn handle_event(st: &Shared, ev: Event) {
                 }
             }
             ClientboundGamePacket::SetTime(t) => {
+                if std::env::var_os("RC_DEBUG").is_some() {
+                    eprintln!("[time] game={} clocks={:?}", t.game_time, t.clock_updates);
+                }
                 // L'horloge de l'Overworld a le plus petit identifiant ; sans horloge (Nether, End), pas de cycle.
                 s.day_time = t
                     .clock_updates

@@ -68,6 +68,7 @@ pub struct Renderer {
     solid_pipe: wgpu::RenderPipeline,
     trans_pipe: wgpu::RenderPipeline,
     ui_pipe: wgpu::RenderPipeline,
+    sky_pipe: wgpu::RenderPipeline,
     cam_buf: wgpu::Buffer,
     cam_bg: wgpu::BindGroup,
     screen_buf: wgpu::Buffer,
@@ -237,6 +238,8 @@ impl Renderer {
         let solid_pipe = pipe("vs_world", "fs_solid", &world_attrs, vstride, None, Some((true, wgpu::CompareFunction::LessEqual)));
         let trans_pipe = pipe("vs_world", "fs_translucent", &world_attrs, vstride, Some(wgpu::BlendState::ALPHA_BLENDING), Some((false, wgpu::CompareFunction::LessEqual)));
         let ui_pipe = pipe("vs_ui", "fs_ui", &ui_attrs, ustride, Some(wgpu::BlendState::ALPHA_BLENDING), None);
+        let add = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
+        let sky_pipe = pipe("vs_world", "fs_sky", &world_attrs, vstride, Some(wgpu::BlendState { color: add, alpha: add }), None);
 
         let depth = make_depth(&device, size);
         Ok(Renderer {
@@ -252,6 +255,7 @@ impl Renderer {
             solid_pipe,
             trans_pipe,
             ui_pipe,
+            sky_pipe,
             cam_buf,
             cam_bg,
             screen_buf,
@@ -381,7 +385,9 @@ impl Renderer {
     }
 
     /// Dessine une image. `anchor` : origine des coordonnées des sommets du monde.
-    pub fn render(&mut self, cam: &Camera, anchor: Vec3, sky: [f32; 4], ui: (&[UiVertex], &[u32])) -> Option<image::RgbaImage> {
+    /// `celestial` : quads du soleil et de la lune (4 sommets chacun), positions relatives à l'œil,
+    /// UV dans l'atlas d'interface.
+    pub fn render(&mut self, cam: &Camera, anchor: Vec3, sky: [f32; 4], celestial: &[Vertex], ui: (&[UiVertex], &[u32])) -> Option<image::RgbaImage> {
         let aspect = self.size.0 as f32 / self.size.1 as f32;
         let mut rel = Camera { eye: cam.eye - anchor, yaw: cam.yaw, pitch: cam.pitch, fov_deg: cam.fov_deg, far: cam.far };
         rel.far = cam.far;
@@ -466,6 +472,22 @@ impl Renderer {
                 occlusion_query_set: None,
             });
             let mut tris = 0u64;
+            if let (Some(uibg), false) = (&self.ui_bg, celestial.is_empty()) {
+                let eye = rel.eye.to_array();
+                let verts: Vec<Vertex> = celestial
+                    .iter()
+                    .map(|v| Vertex { pos: [v.pos[0] + eye[0], v.pos[1] + eye[1], v.pos[2] + eye[2]], ..*v })
+                    .collect();
+                let idx: Vec<u32> = (0..verts.len() as u32 / 4).flat_map(|q| [0, 1, 2, 0, 2, 3].map(|i| q * 4 + i)).collect();
+                let vb = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&verts), usage: wgpu::BufferUsages::VERTEX });
+                let ib = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&idx), usage: wgpu::BufferUsages::INDEX });
+                pass.set_pipeline(&self.sky_pipe);
+                pass.set_bind_group(0, &self.cam_bg, &[]);
+                pass.set_bind_group(1, uibg, &[]);
+                pass.set_vertex_buffer(0, vb.slice(..));
+                pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..idx.len() as u32, 0, 0..1);
+            }
             if let Some(atlas) = &self.atlas_bg {
                 pass.set_bind_group(0, &self.cam_bg, &[]);
                 pass.set_bind_group(1, atlas, &[]);

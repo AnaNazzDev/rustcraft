@@ -24,6 +24,11 @@ pub struct UiAtlas {
 }
 
 impl UiAtlas {
+    /// Coordonnées (u0, v0, u1, v1) d'un sprite de l'atlas.
+    pub fn uv(&self, name: &str) -> Option<[f32; 4]> {
+        self.sprites.get(name).copied()
+    }
+
     pub fn build(res: &Resources, icons: Vec<(String, RgbaImage)>) -> UiAtlas {
         let mut pieces: Vec<(String, RgbaImage)> = Vec::new();
         let mut white = RgbaImage::new(4, 4);
@@ -37,6 +42,11 @@ impl UiAtlas {
         for t in crate::inv::TEXTURES {
             if let Some(img) = res.read_png(&format!("minecraft/textures/gui/container/{t}.png")) {
                 pieces.push((format!("container/{t}"), img));
+            }
+        }
+        for t in ["sun", "moon/full_moon", "moon/waning_gibbous", "moon/third_quarter", "moon/waning_crescent", "moon/new_moon", "moon/waxing_crescent", "moon/first_quarter", "moon/waxing_gibbous"] {
+            if let Some(img) = res.read_png(&format!("minecraft/textures/environment/celestial/{t}.png")) {
+                pieces.push((format!("celestial/{t}"), img));
             }
         }
         if let Some(img) = res.read_png("minecraft/textures/gui/title/background/panorama_0.png") {

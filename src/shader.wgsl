@@ -103,3 +103,10 @@ fn fs_ui(i: VOut) -> @location(0) vec4<f32> {
     let t = textureSample(tex, samp, i.uv);
     return t * i.color;
 }
+
+// Soleil et lune : textures sur fond noir, ajoutées au ciel (mélange additif), sans brouillard.
+@fragment
+fn fs_sky(i: VOut) -> @location(0) vec4<f32> {
+    let t = textureSample(tex, samp, i.uv);
+    return vec4<f32>(t.rgb * i.color.rgb * i.color.a, 1.0);
+}
