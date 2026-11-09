@@ -20,6 +20,8 @@ pub struct UiAtlas {
     pub image: RgbaImage,
     sprites: HashMap<String, [f32; 4]>,
     glyphs: HashMap<char, Glyph>,
+    /// Avances des caractères sans dessin (provider « space », glyphes vides).
+    spaces: HashMap<char, f32>,
     white: [f32; 4],
 }
 
@@ -84,7 +86,7 @@ impl UiAtlas {
             );
         }
         let white = [0.5 / fw as f32, 0.5 / fh as f32, 2.0 / fw as f32, 2.0 / fh as f32];
-        UiAtlas { image, sprites: HashMap::new(), glyphs, white }
+        UiAtlas { image, sprites: HashMap::new(), glyphs, spaces: HashMap::new(), white }
     }
 
     pub fn build(res: &Resources, icons: Vec<(String, RgbaImage)>) -> UiAtlas {
@@ -126,28 +128,84 @@ impl UiAtlas {
         if let Some(img) = res.read_png("minecraft/textures/block/dirt.png") {
             pieces.push(("dirt".into(), img));
         }
-        // Police bitmap du jeu.
-        let font = res.read_json("minecraft/font/include/default.json").or_else(|| res.read_json("minecraft/font/default.json"));
-        let mut font_sheets: Vec<(usize, i32, i32, Vec<Vec<char>>)> = Vec::new();
-        if let Some(providers) = font.as_ref().and_then(|f| f.get("providers")).and_then(|p| p.as_array()) {
-            for p in providers {
-                if p.get("type").and_then(|t| t.as_str()) != Some("bitmap") {
-                    continue;
-                }
-                let Some(file) = p.get("file").and_then(|f| f.as_str()) else { continue };
-                let (ns, path) = split_id(file);
-                let Some(img) = res.read_png(&format!("{ns}/textures/{path}")) else { continue };
-                let height = p.get("height").and_then(|h| h.as_i64()).unwrap_or(8) as i32;
-                let ascent = p.get("ascent").and_then(|h| h.as_i64()).unwrap_or(7) as i32;
-                let chars: Vec<Vec<char>> = p
-                    .get("chars")
-                    .and_then(|c| c.as_array())
-                    .map(|a| a.iter().filter_map(|r| r.as_str()).map(|r| r.chars().collect()).collect())
-                    .unwrap_or_default();
-                font_sheets.push((pieces.len(), height, ascent, chars));
-                pieces.push((format!("font:{file}"), img));
+        // Police « minecraft:default » : celle du jeu, plus les ajouts des packs (les packs
+        // de serveur y rangent leurs icônes et fonds de menu en caractères privés).
+        let mut providers: Vec<serde_json::Value> = Vec::new();
+        let mut files: Vec<serde_json::Value> =
+            res.read_all("minecraft/font/default.json").iter().filter_map(|b| serde_json::from_slice(b).ok()).collect();
+        files.reverse(); // le pack le plus prioritaire d'abord : le premier qui définit un caractère gagne
+        files.extend(res.read_json("minecraft/font/include/default.json"));
+        files.extend(res.read_json("minecraft/font/include/space.json"));
+        for f in &files {
+            if let Some(a) = f.get("providers").and_then(|p| p.as_array()) {
+                providers.extend(a.iter().cloned());
             }
         }
+        // (caractère, pièce, hauteur rendue, ascent, largeur et hauteur utiles en pixels source)
+        let mut glyph_pieces: Vec<(char, usize, f32, i32, u32, u32)> = Vec::new();
+        let mut spaces: HashMap<char, f32> = HashMap::new();
+        let mut seen: std::collections::HashSet<char> = std::collections::HashSet::new();
+        let mut sheets = 0;
+        for p in &providers {
+            let ty = p.get("type").and_then(|t| t.as_str()).unwrap_or("").trim_start_matches("minecraft:");
+            if ty == "space" {
+                if let Some(m) = p.get("advances").and_then(|a| a.as_object()) {
+                    for (k, v) in m {
+                        if let (Some(c), Some(a)) = (k.chars().next(), v.as_f64()) {
+                            if seen.insert(c) {
+                                spaces.insert(c, a as f32);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if ty != "bitmap" {
+                continue;
+            }
+            let Some(file) = p.get("file").and_then(|f| f.as_str()) else { continue };
+            let (ns, path) = split_id(file);
+            let Some(img) = res.read_png(&format!("{ns}/textures/{path}")) else { continue };
+            sheets += 1;
+            let height = p.get("height").and_then(|h| h.as_f64()).unwrap_or(8.0) as f32;
+            let ascent = p.get("ascent").and_then(|h| h.as_i64()).unwrap_or(7) as i32;
+            let rows: Vec<Vec<char>> = p
+                .get("chars")
+                .and_then(|c| c.as_array())
+                .map(|a| a.iter().filter_map(|r| r.as_str()).map(|r| r.chars().collect()).collect())
+                .unwrap_or_default();
+            let nrows = rows.len().max(1) as u32;
+            let ncols = rows.iter().map(|r| r.len()).max().unwrap_or(16).max(1) as u32;
+            let (cw, ch) = (img.width() / ncols, img.height() / nrows);
+            if cw == 0 || ch == 0 {
+                continue;
+            }
+            for (r, row) in rows.iter().enumerate() {
+                for (c, chr) in row.iter().enumerate() {
+                    if *chr == '\0' || *chr == ' ' || seen.contains(chr) {
+                        continue;
+                    }
+                    seen.insert(*chr);
+                    let cell = image::imageops::crop_imm(&img, c as u32 * cw, r as u32 * ch, cw, ch).to_image();
+                    let wmax = (0..cw).rev().find(|&x| (0..ch).any(|y| cell.get_pixel(x, y)[3] > 0)).map(|x| x + 1).unwrap_or(0);
+                    if wmax == 0 {
+                        // glyphe vide : rien à dessiner, mais il compte pour l'avance
+                        spaces.insert(*chr, 0.0);
+                        continue;
+                    }
+                    let mut cell = image::imageops::crop_imm(&cell, 0, 0, wmax, ch).to_image();
+                    // Les grands glyphes (fonds de menu) sont réduits pour tenir dans l'atlas.
+                    let k = (96.0 / ch as f32).min(256.0 / wmax as f32).min(1.0);
+                    if k < 1.0 {
+                        let (nw, nh) = (((wmax as f32 * k).round() as u32).max(1), ((ch as f32 * k).round() as u32).max(1));
+                        cell = image::imageops::resize(&cell, nw, nh, image::imageops::FilterType::Triangle);
+                    }
+                    glyph_pieces.push((*chr, pieces.len(), height, ascent, wmax, ch));
+                    pieces.push((format!("glyph:{}", *chr as u32), cell));
+                }
+            }
+        }
+        log::info!("police : {} planches, {} glyphes, {} espaces", sheets, glyph_pieces.len(), spaces.len());
 
         pieces.extend(icons);
         // Rangement en étagères, des plus hautes aux plus basses (atlas compact, ≤ 2048).
@@ -178,49 +236,24 @@ impl UiAtlas {
             sprites.insert(name.clone(), [*px as f32 / fw, *py as f32 / fh, (px + img.width()) as f32 / fw, (py + img.height()) as f32 / fh]);
         }
         let mut glyphs = HashMap::new();
-        for (piece, height, ascent, rows) in font_sheets.into_iter().rev() {
-            let (_, img) = &pieces[piece];
+        for (chr, piece, height, ascent, wsrc, hsrc) in glyph_pieces {
             let (px, py) = places[piece];
-            let nrows = rows.len().max(1) as u32;
-            let ncols = rows.first().map(|r| r.len()).unwrap_or(16).max(1) as u32;
-            let cw = img.width() / ncols;
-            let ch = img.height() / nrows;
-            let scale = height as f32 / ch as f32;
-            for (r, row) in rows.iter().enumerate() {
-                for (c, chr) in row.iter().enumerate() {
-                    if *chr == '\0' || *chr == ' ' {
-                        continue;
-                    }
-                    let (gx, gy) = (c as u32 * cw, r as u32 * ch);
-                    let mut wmax = 0;
-                    for xx in 0..cw {
-                        for yy in 0..ch {
-                            if img.get_pixel(gx + xx, gy + yy)[3] > 0 {
-                                wmax = wmax.max(xx + 1);
-                            }
-                        }
-                    }
-                    if wmax == 0 {
-                        continue;
-                    }
-                    let ax = px + gx;
-                    let ay = py + gy;
-                    glyphs.insert(
-                        *chr,
-                        Glyph {
-                            uv: [ax as f32 / fw, ay as f32 / fh, (ax + wmax) as f32 / fw, (ay + ch) as f32 / fh],
-                            w: wmax as f32 * scale,
-                            h: ch as f32 * scale,
-                            y: (7 - ascent) as f32,
-                            advance: wmax as f32 * scale + 1.0,
-                        },
-                    );
-                }
-            }
+            let img = &pieces[piece].1;
+            let scale = height / hsrc as f32;
+            glyphs.insert(
+                chr,
+                Glyph {
+                    uv: [px as f32 / fw, py as f32 / fh, (px + img.width()) as f32 / fw, (py + img.height()) as f32 / fh],
+                    w: wsrc as f32 * scale,
+                    h: height,
+                    y: (7 - ascent) as f32,
+                    advance: wsrc as f32 * scale + 1.0,
+                },
+            );
         }
         let white = sprites["white"];
         let white = [white[0] + 0.5 / fw, white[1] + 0.5 / fh, white[0] + 2.0 / fw, white[1] + 2.0 / fh];
-        UiAtlas { image, sprites, glyphs, white }
+        UiAtlas { image, sprites, glyphs, spaces, white }
     }
 }
 
@@ -343,7 +376,18 @@ impl<'a> Ui<'a> {
         if c == ' ' {
             return 4.0;
         }
-        self.atlas.glyphs.get(&c).map(|g| g.advance).unwrap_or(6.0)
+        if let Some(g) = self.atlas.glyphs.get(&c) {
+            return g.advance;
+        }
+        if let Some(a) = self.atlas.spaces.get(&c) {
+            return *a;
+        }
+        // Caractères privés sans glyphe (polices de pack non chargées) : on ne laisse pas de trou.
+        if ('\u{E000}'..='\u{F8FF}').contains(&c) {
+            0.0
+        } else {
+            6.0
+        }
     }
 
     /// Texte à la police du jeu ; `size` = hauteur d'une ligne en pixels écran.
@@ -364,6 +408,52 @@ impl<'a> Ui<'a> {
             }
         }
         cx - x
+    }
+
+    /// Largeur d'une ligne de texte riche (le gras avance d'un pixel de plus par caractère).
+    pub fn rich_width(&self, l: &crate::rich::Line, size: f32) -> f32 {
+        let k = size / 8.0;
+        l.iter().map(|s| self.text_width(&s.text, size) + if s.bold { s.text.chars().count() as f32 * k } else { 0.0 }).sum()
+    }
+
+    /// Ligne de texte riche (couleurs, gras), avec ombre comme dans le jeu.
+    pub fn rich(&mut self, l: &crate::rich::Line, x: f32, y: f32, size: f32) -> f32 {
+        let k = size / 8.0;
+        let mut cx = x;
+        for s in l {
+            let col = (s.color << 8) | 0xFF;
+            if s.bold {
+                for c in s.text.chars() {
+                    let t = c.to_string();
+                    self.text(&t, cx + k, y, size, col, true);
+                    cx += self.text(&t, cx, y, size, col, true) + k;
+                }
+            } else {
+                cx += self.text(&s.text, cx, y, size, col, true);
+            }
+        }
+        cx - x
+    }
+
+    /// Infobulle façon jeu (fond violet foncé, liseré) près de (x, y), gardée dans l'écran.
+    pub fn tooltip(&mut self, lines: &[crate::rich::Line], x: f32, y: f32, s: f32) {
+        if lines.is_empty() {
+            return;
+        }
+        let size = 8.0 * s;
+        let w = lines.iter().map(|l| self.rich_width(l, size)).fold(0.0f32, f32::max);
+        // Première ligne (nom) un peu détachée, comme dans le jeu.
+        let h = lines.len() as f32 * 10.0 * s + if lines.len() > 1 { 2.0 * s } else { 0.0 } - 2.0 * s;
+        let px = (x + 12.0 * s).min(self.width - w - 4.0 * s).max(4.0 * s);
+        let py = (y - 12.0 * s).min(self.height - h - 4.0 * s).max(4.0 * s);
+        let r = Rect::new(px - 3.0 * s, py - 3.0 * s, w + 6.0 * s, h + 6.0 * s);
+        self.fill(r, 0x100010F0);
+        self.frame(Rect::new(r.x + s, r.y + s, r.w - 2.0 * s, r.h - 2.0 * s), s, 0x5000FF50);
+        let mut ly = py;
+        for (i, l) in lines.iter().enumerate() {
+            self.rich(l, px, ly, size);
+            ly += 10.0 * s + if i == 0 { 2.0 * s } else { 0.0 };
+        }
     }
 
     pub fn text_centered(&mut self, s: &str, cx: f32, y: f32, size: f32, color: u32) {

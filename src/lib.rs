@@ -11,6 +11,7 @@ pub mod mesh;
 pub mod models;
 pub mod net;
 pub mod render;
+pub mod rich;
 pub mod serverpack;
 pub mod skins;
 pub mod sound;

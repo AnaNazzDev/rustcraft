@@ -60,8 +60,38 @@ pub async fn ensure_client_jar(data: &Path, progress: impl Fn(String)) -> Result
 struct Pack {
     name: String,
     zip: Mutex<zip::ZipArchive<File>>,
-    /// Certains packs ont tout dans un sous-dossier : on retient le préfixe.
-    prefix: String,
+    /// Racines à consulter, de la plus prioritaire à la moins prioritaire : overlays actifs
+    /// de `pack.mcmeta` (le dernier listé gagne), puis la racine du pack (avec son éventuel
+    /// sous-dossier).
+    roots: Vec<String>,
+}
+
+/// Format de resource pack du client 26.2 (version.json : resource_major 88).
+pub const PACK_FORMAT: i64 = 88;
+
+/// Une borne de format : `46`, `[88, 0]` ou `{"min_inclusive": 88, ...}` (ancienne forme) → major.
+fn format_major(v: &serde_json::Value) -> Option<i64> {
+    v.as_i64().or_else(|| v.as_array()?.first()?.as_i64())
+}
+
+/// Dossiers d'overlay actifs pour notre format, dans l'ordre du fichier.
+fn active_overlays(meta: &serde_json::Value) -> Vec<String> {
+    let Some(entries) = meta.pointer("/overlays/entries").and_then(|e| e.as_array()) else { return Vec::new() };
+    entries
+        .iter()
+        .filter_map(|e| {
+            let dir = e.get("directory")?.as_str()?;
+            let (min, max) = match (e.get("min_format").and_then(format_major), e.get("max_format").and_then(format_major)) {
+                (Some(a), Some(b)) => (a, b),
+                _ => match e.get("formats")? {
+                    serde_json::Value::Array(a) if a.len() == 2 => (a[0].as_i64()?, a[1].as_i64()?),
+                    serde_json::Value::Object(o) => (o.get("min_inclusive")?.as_i64()?, o.get("max_inclusive")?.as_i64()?),
+                    v => (v.as_i64()?, v.as_i64()?),
+                },
+            };
+            (min..=max).contains(&PACK_FORMAT).then(|| dir.to_string())
+        })
+        .collect()
 }
 
 /// Accès aux fichiers `assets/...` en respectant la priorité des packs.
@@ -116,33 +146,60 @@ impl Resources {
                 prefix = n.trim_end_matches("pack.mcmeta").to_string();
             }
         }
+        let meta: serde_json::Value = match zip.by_name(&format!("{prefix}pack.mcmeta")) {
+            Ok(mut f) => {
+                let mut v = Vec::new();
+                let _ = f.read_to_end(&mut v);
+                serde_json::from_slice(&v).unwrap_or_default()
+            }
+            Err(_) => serde_json::Value::Null,
+        };
+        let overlays = active_overlays(&meta);
+        if !overlays.is_empty() {
+            log::info!("{} : overlays actifs {:?}", path.display(), overlays);
+        }
+        let mut roots: Vec<String> = overlays.iter().rev().map(|d| format!("{prefix}{d}/")).collect();
+        roots.push(prefix);
         Ok(Pack {
             name: path.file_name().unwrap_or_default().to_string_lossy().into(),
             zip: Mutex::new(zip),
-            prefix,
+            roots,
         })
     }
 
     /// Lit `assets/<path>` depuis le pack le plus prioritaire qui l'a.
     pub fn read(&self, path: &str) -> Option<Vec<u8>> {
         for p in &self.packs {
-            let full = format!("{}assets/{}", p.prefix, path);
-            let r = {
-                let mut z = p.zip.lock();
-                let x = match z.by_name(&full) {
-                    Ok(mut f) => {
-                        let mut v = Vec::with_capacity(f.size() as usize);
-                        f.read_to_end(&mut v).ok().map(|_| v)
+            let mut z = p.zip.lock();
+            for root in &p.roots {
+                if let Ok(mut f) = z.by_name(&format!("{root}assets/{path}")) {
+                    let mut v = Vec::with_capacity(f.size() as usize);
+                    if f.read_to_end(&mut v).is_ok() {
+                        return Some(v);
                     }
-                    Err(_) => None,
-                };
-                x
-            };
-            if r.is_some() {
-                return r;
+                }
             }
         }
         None
+    }
+
+    /// Lit `assets/<path>` dans chaque pack qui l'a, du moins au plus prioritaire
+    /// (pour les fichiers qui se cumulent entre packs, comme les polices).
+    pub fn read_all(&self, path: &str) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        for p in self.packs.iter().rev() {
+            let mut z = p.zip.lock();
+            for root in &p.roots {
+                if let Ok(mut f) = z.by_name(&format!("{root}assets/{path}")) {
+                    let mut v = Vec::with_capacity(f.size() as usize);
+                    if f.read_to_end(&mut v).is_ok() {
+                        out.push(v);
+                        break;
+                    }
+                }
+            }
+        }
+        out
     }
 
     pub fn read_json(&self, path: &str) -> Option<serde_json::Value> {

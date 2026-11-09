@@ -13,6 +13,9 @@ pub struct PackRequest {
     pub id: String,
     pub url: String,
     pub hash: String,
+    /// Pseudo et UUID (sans tirets) du joueur, envoyés en en-têtes comme le jeu officiel.
+    pub user: String,
+    pub uuid: String,
 }
 
 fn cache_name(req: &PackRequest) -> String {
@@ -33,8 +36,25 @@ pub async fn fetch(data: &Path, req: &PackRequest, progress: impl Fn(String)) ->
         log::info!("pack serveur en cache : {}", path.display());
         return Ok(path);
     }
+    // Mêmes en-têtes que DownloadedPackSource.createDownloadHeaders() du client 26.2.
     let http = reqwest::Client::builder().user_agent("Minecraft Java/26.2").build()?;
-    let mut resp = http.get(&req.url).send().await?.error_for_status()?;
+    let resp = http
+        .get(&req.url)
+        .header("X-Minecraft-Username", &req.user)
+        .header("X-Minecraft-UUID", &req.uuid)
+        .header("X-Minecraft-Version", "26.2")
+        .header("X-Minecraft-Version-ID", "26.2")
+        .header("X-Minecraft-Pack-Format", "88")
+        .send()
+        .await
+        .map_err(|e| anyhow!("téléchargement impossible : {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        let body: String = body.chars().take(120).collect();
+        return Err(anyhow!("le serveur du pack répond HTTP {status} {}", body.trim()));
+    }
+    let mut resp = resp;
     let total = resp.content_length().unwrap_or(0);
     if total > MAX_SIZE {
         return Err(anyhow!("pack trop gros ({} Mo)", total / 1_000_000));

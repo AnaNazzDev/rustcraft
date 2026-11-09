@@ -17,7 +17,7 @@ pub struct NetState {
     pub phase: &'static str,
     pub client: Option<Client>,
     pub connected: bool,
-    pub chat: VecDeque<String>,
+    pub chat: VecDeque<crate::rich::Line>,
     /// Sections à remailler (x, y, z en coordonnées de section).
     pub dirty_blocks: Vec<[i32; 3]>,
     pub chunks_loaded: Vec<[i32; 2]>,
@@ -255,10 +255,15 @@ impl Net {
                 use azalea::ecs::system::Query;
                 use azalea::packet::game::ResourcePackEvent;
                 let st2 = st.clone();
-                let sys = move |mut ev: MessageReader<ResourcePackEvent>| {
+                let sys = move |mut ev: MessageReader<ResourcePackEvent>, profiles: Query<&azalea::player::GameProfileComponent>| {
                     for e in ev.read() {
                         log::info!("pack proposé par le serveur : {} (obligatoire : {})", e.url, e.required);
-                        st2.lock().pack_requests.push(crate::serverpack::PackRequest { id: e.id.to_string(), url: e.url.clone(), hash: e.hash.clone() });
+                        // Le jeu officiel s'identifie (pseudo, UUID) : CraftEngine & co refusent sinon.
+                        let (user, uuid) = profiles
+                            .get(e.entity)
+                            .map(|p| (p.name.clone(), p.uuid.simple().to_string()))
+                            .unwrap_or_default();
+                        st2.lock().pack_requests.push(crate::serverpack::PackRequest { id: e.id.to_string(), url: e.url.clone(), hash: e.hash.clone(), user, uuid });
                     }
                 };
                 // Suivi de l'étape : azalea ne prévient qu'à l'entrée dans le monde (Login), et
@@ -466,7 +471,11 @@ async fn microsoft_account(path: &PathBuf) -> anyhow::Result<Account> {
 }
 
 fn push_chat(s: &mut NetState, line: String) {
-    log::info!("[chat] {line}");
+    push_chat_rich(s, crate::rich::text(line, 0xFFFFFF));
+}
+
+fn push_chat_rich(s: &mut NetState, line: crate::rich::Line) {
+    log::info!("[chat] {}", crate::rich::plain(&line));
     s.chat.push_back(line);
     while s.chat.len() > 100 {
         s.chat.pop_front();
@@ -484,7 +493,7 @@ fn handle_event(st: &Shared, ev: Event) {
             s.connected = true;
             s.status.clear();
         }
-        Event::Chat(m) => push_chat(&mut s, m.message().to_string()),
+        Event::Chat(m) => push_chat_rich(&mut s, crate::rich::line(&m.message(), 0xFFFFFF)),
         Event::ReceiveChunk(p) => s.chunks_loaded.push([p.x, p.z]),
         Event::Disconnect(reason) => {
             let r = reason.map(|r| r.to_string()).unwrap_or_default();

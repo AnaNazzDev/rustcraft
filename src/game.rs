@@ -134,6 +134,10 @@ pub struct Game {
     pub pointer: (f32, f32),
     /// Mode de clic tactile dans l'inventaire : 0 normal, 1 moitié (clic droit), 2 rapide (maj+clic).
     inv_mode: u8,
+    /// Case dont l'infobulle est affichée en tactile (mode « ? »).
+    inv_info: Option<usize>,
+    /// Nom de l'objet en main et moment où il a changé (affiché 2 s au-dessus du hotbar).
+    held_name: Mutex<(String, Instant)>,
     /// L'écran d'inventaire a été ouvert par le serveur (coffre…).
     inv_server: bool,
     // Monde
@@ -253,6 +257,8 @@ impl Game {
             slot: 0,
             pointer: (0.0, 0.0),
             inv_mode: 0,
+            inv_info: None,
+            held_name: Mutex::new((String::new(), Instant::now())),
             inv_server: false,
             anchor: None,
             pending: HashSet::new(),
@@ -614,7 +620,7 @@ impl Game {
                 Err(e) => {
                     log::warn!("pack du serveur : {e:#}");
                     *self.pack_status.lock() = None;
-                    self.net.state.lock().chat.push_back(format!("Échec du pack du serveur : {e:#}"));
+                    self.net.state.lock().chat.push_back(crate::rich::text(format!("Échec du pack du serveur : {e:#}"), 0xFF5555));
                 }
             }
         }
@@ -662,7 +668,7 @@ impl Game {
                 }
                 Err(e) if reload => {
                     *self.pack_status.lock() = None;
-                    self.net.state.lock().chat.push_back(format!("Pack du serveur inutilisable : {e:#}"));
+                    self.net.state.lock().chat.push_back(crate::rich::text(format!("Pack du serveur inutilisable : {e:#}"), 0xFF5555));
                 }
                 Err(_) => {}
             }
@@ -1003,10 +1009,20 @@ impl Game {
             "inv_close" if down => self.close_inventory(),
             "inv_mode:1" if down => self.inv_mode = if self.inv_mode == 1 { 0 } else { 1 },
             "inv_mode:2" if down => self.inv_mode = if self.inv_mode == 2 { 0 } else { 2 },
+            "inv_mode:3" if down => {
+                self.inv_mode = if self.inv_mode == 3 { 0 } else { 3 };
+                self.inv_info = None;
+            }
+            "inv_out" if down && self.inv_mode == 3 => self.inv_info = None,
             "inv_out" if down => self.inv_click(None, self.inv_mode != 1),
             s if down && s.starts_with("inv:") => {
                 if let Ok(n) = s[4..].parse() {
-                    self.inv_click(Some(n), self.inv_mode != 1);
+                    // Mode « ? » : un appui montre l'infobulle de la case sans rien déplacer.
+                    if self.inv_mode == 3 {
+                        self.inv_info = if self.inv_info == Some(n) { None } else { Some(n) };
+                    } else {
+                        self.inv_click(Some(n), self.inv_mode != 1);
+                    }
                 }
             }
             _ if !down => {}
@@ -1456,17 +1472,16 @@ impl Game {
                 ui.fill(r, 0xFFFFFF80);
             }
         }
-        // Infobulle : nom de l'objet survolé (souris).
-        if !self.touch_mode {
-            if let Some(n) = hover.as_deref().and_then(|z| z.strip_prefix("inv:")).and_then(|n| n.parse::<usize>().ok()) {
-                if let Some(st) = menu.slot(n).filter(|st| !st.is_empty()) {
-                    let t = item_label(st.kind().to_str());
-                    let tw = ui.text_width(&t, 8.0 * s);
-                    let (px, py) = (self.pointer.0 + 12.0 * s, self.pointer.1 - 12.0 * s);
-                    ui.fill(Rect::new(px - 3.0 * s, py - 3.0 * s, tw + 6.0 * s, 14.0 * s), 0x100010F0);
-                    ui.frame(Rect::new(px - 3.0 * s, py - 3.0 * s, tw + 6.0 * s, 14.0 * s), s, 0x5000FFA0);
-                    ui.text(&t, px, py, 8.0 * s, 0xFFFFFFFF, true);
-                }
+        // Infobulle (nom, lore) : case survolée à la souris, ou touchée en mode « ? ».
+        let info = if self.touch_mode {
+            self.inv_info.filter(|_| self.inv_mode == 3)
+        } else {
+            hover.as_deref().and_then(|z| z.strip_prefix("inv:")).and_then(|n| n.parse::<usize>().ok())
+        };
+        let tip = info.and_then(|n| menu.slot(n)).filter(|st| !st.is_empty() && carried.is_empty()).map(crate::rich::tooltip);
+        if let (Some(n), true) = (info, self.touch_mode) {
+            if let Some((_, sx, sy)) = lay.slots.iter().find(|(i, _, _)| *i == n) {
+                ui.frame(Rect::new(x0 + sx * s - s, y0 + sy * s - s, 18.0 * s, 18.0 * s), s, 0xFFFF55FF);
             }
         }
         // Boutons tactiles : modes de clic et fermeture.
@@ -1476,15 +1491,22 @@ impl Game {
             ui.touch_button("inv_close", "X", Rect::new(bx, y0, 22.0 * bs, 18.0 * bs), false);
             ui.touch_button("inv_mode:1", "1/2", Rect::new(bx, y0 + 22.0 * bs, 30.0 * bs, 18.0 * bs), self.inv_mode == 1);
             ui.touch_button("inv_mode:2", ">>", Rect::new(bx, y0 + 44.0 * bs, 30.0 * bs, 18.0 * bs), self.inv_mode == 2);
+            ui.touch_button("inv_mode:3", "?", Rect::new(bx, y0 + 66.0 * bs, 30.0 * bs, 18.0 * bs), self.inv_mode == 3);
             if !carried.is_empty() {
-                let t = item_label(carried.kind().to_str());
-                ui.text_centered(&t, w / 2.0, y0 - 11.0 * bs, 8.0 * bs, 0xFFFFFFFF);
+                let l = crate::rich::name(&carried);
+                let tw = ui.rich_width(&l, 8.0 * bs);
+                ui.rich(&l, (w - tw) / 2.0, y0 - 11.0 * bs, 8.0 * bs);
             }
         }
         // Objet tenu : sous le pointeur.
         if !carried.is_empty() {
             let r = Rect::new(self.pointer.0 - 8.0 * s, self.pointer.1 - 8.0 * s, 16.0 * s, 16.0 * s);
             Self::draw_stack(ui, &carried, r);
+        }
+        if let Some(lines) = tip {
+            // En tactile, l'infobulle se place au-dessus de la fenêtre (le doigt cache le reste).
+            let (tx, ty) = if self.touch_mode { (x0 - 12.0 * s, y0 + 12.0 * s) } else { self.pointer };
+            ui.tooltip(&lines, tx, ty, s.min(ui.scale.max(1.0)));
         }
     }
 
@@ -1572,6 +1594,24 @@ impl Game {
                 let Some(stack) = menu.slot(start + i) else { continue };
                 let r = Rect::new(hb.x + (3.0 + i as f32 * 20.0) * s, hb.y + 3.0 * s, 16.0 * s, 16.0 * s);
                 Self::draw_stack(ui, stack, r);
+            }
+            // Nom de l'objet en main quand il change (comme le jeu : 2 s puis fondu).
+            if let Some(stack) = menu.slot(start + self.slot as usize).filter(|st| !st.is_empty()) {
+                let l = crate::rich::name(stack);
+                let key = format!("{:?}{}", stack.kind(), crate::rich::plain(&l));
+                let mut held = self.held_name.lock();
+                if held.0 != key {
+                    *held = (key, Instant::now());
+                }
+                let t = held.1.elapsed().as_secs_f32();
+                if t < 2.5 {
+                    let tw = ui.rich_width(&l, 8.0 * s);
+                    let creative = matches!(client.component::<GameMode>().map(|g| *g), Ok(GameMode::Creative | GameMode::Spectator));
+                    let y = hb.y - (if creative { 14.0 } else { 30.0 }) * s;
+                    ui.rich(&l, w_center(hb) - tw / 2.0, y, 8.0 * s);
+                }
+            } else {
+                self.held_name.lock().0.clear();
             }
         }
         let mode = client.component::<GameMode>().map(|g| *g).unwrap_or(GameMode::Survival);
@@ -1663,16 +1703,16 @@ impl Game {
             self.draw_status(ui, &client, hb);
         }
         // Chat (les 10 dernières lignes)
-        let chat: Vec<String> = self.net.state.lock().chat.iter().rev().take(10).cloned().collect();
+        let chat: Vec<crate::rich::Line> = self.net.state.lock().chat.iter().rev().take(10).cloned().collect();
         let line = 9.0 * s;
         // En tactile, le chat va en haut à gauche (comme Bedrock) pour ne pas passer sous la croix.
         let top_chat = self.touch_mode;
-        let shown: Vec<&String> = if top_chat { chat.iter().take(6).rev().collect() } else { chat.iter().collect() };
+        let shown: Vec<&crate::rich::Line> = if top_chat { chat.iter().take(6).rev().collect() } else { chat.iter().collect() };
         let mut y = if top_chat { 14.0 * s } else { h - 40.0 * s };
         for l in shown {
-            let tw = ui.text_width(l, 8.0 * s);
+            let tw = ui.rich_width(l, 8.0 * s);
             ui.fill(Rect::new(2.0 * s, y - s, tw + 4.0 * s, line), 0x00000070);
-            ui.text(l, 4.0 * s, y, 8.0 * s, 0xFFFFFFFF, true);
+            ui.rich(l, 4.0 * s, y, 8.0 * s);
             y += if top_chat { line } else { -line };
         }
         if self.screen == Screen::Chat {
@@ -1791,9 +1831,8 @@ fn load_assets(data: &PathBuf, status: &Mutex<String>, rt: &tokio::runtime::Hand
     Ok(Loaded { reg: Arc::new(reg), res: Arc::new(res), ui })
 }
 
-/// Nom lisible d'un objet (« diamond_sword » → « Diamond sword »).
-fn item_label(id: &str) -> String {
-    crate::lang::item_name(id)
+fn w_center(r: Rect) -> f32 {
+    r.x + r.w / 2.0
 }
 
 /// Positions des étoiles (directions unitaires), taille et rotation, tirées une fois pour toutes.
