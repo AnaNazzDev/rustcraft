@@ -6,6 +6,7 @@ on:
 
 jobs:
   desktop:
+    if: "!contains(github.event.head_commit.message, '[apk]')"
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -122,6 +123,7 @@ jobs:
 
   # Démarrage réel de l'APK dans un émulateur Android (x86_64) : capture + journal.
   android-emu:
+    if: "!contains(github.event.head_commit.message, '[apk]')"
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:

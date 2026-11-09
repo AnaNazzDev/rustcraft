@@ -1225,7 +1225,8 @@ impl Game {
             Screen::Loading => {
                 ui.tiled("dirt", Rect::new(0.0, 0.0, w, h), 32.0 * ui.scale, 0x404040FF);
                 let msg = self.loading.lock().clone();
-                ui.text_centered(&msg, w / 2.0, h / 2.0, 8.0 * ui.scale, 0xFFFFFFFF);
+                let size = 8.0 * ui.scale;
+                centered_lines(&mut ui, &msg, w / 2.0, h / 2.0, w * 0.9, size, 0xFFFFFFFF, false);
             }
             Screen::Menu => self.draw_menu(&mut ui),
             Screen::Game | Screen::Chat | Screen::Pause | Screen::Inventory => self.draw_hud(&mut ui, in_world),
@@ -1308,7 +1309,7 @@ impl Game {
             y += 36.0 * s;
         }
         if !status.is_empty() {
-            ui.text_centered(&status, w / 2.0, y, 8.0 * s, 0xFFFF55FF);
+            centered_lines(ui, &status, w / 2.0, y, w * 0.9, 8.0 * s, 0xFFFF55FF, false);
         }
         let ver = format!("Rustcraft {}  ·  usage privé", env!("CARGO_PKG_VERSION"));
         ui.text(&ver, 2.0 * s, h - 10.0 * s, 8.0 * s, 0xFFFFFF90, true);
@@ -1637,12 +1638,12 @@ impl Game {
             }
             let status = self.net.state.lock().status.clone();
             let msg = if status.is_empty() { "Chargement du terrain…".to_string() } else { status };
-            ui.text_centered(&msg, w / 2.0, h / 2.0 - 10.0 * s, 8.0 * s, 0xFFFFFFFF);
+            centered_lines(ui, &msg, w / 2.0, h / 2.0 - 10.0 * s, w * 0.9, 8.0 * s, 0xFFFFFFFF, true);
             ui.button("disconnect", "Annuler", Rect::new(w / 2.0 - 50.0 * s, h / 2.0 + 10.0 * s, 100.0 * s, 20.0 * s), false);
             return;
         }
         if let Some(m) = self.pack_status.lock().clone() {
-            ui.text_centered(&m, w / 2.0, 6.0 * s, 8.0 * s, 0xFFFF80FF);
+            centered_lines(ui, &m, w / 2.0, 6.0 * s, w * 0.9, 8.0 * s, 0xFFFF80FF, false);
         }
         // Viseur
         let c = 15.0 * s;
@@ -1852,6 +1853,17 @@ fn wrap(s: &str, n: usize) -> Vec<String> {
         out.push(line);
     }
     out
+}
+
+/// Texte centré, découpé à `max_w` ; `up` : le bloc finit à `y` (il remonte) au lieu d'y commencer.
+fn centered_lines(ui: &mut Ui, text: &str, cx: f32, y: f32, max_w: f32, size: f32, color: u32, up: bool) {
+    let lines = wrap_text(ui, text, max_w, size);
+    let step = size * 1.4;
+    let mut y = if up { y - step * (lines.len().saturating_sub(1)) as f32 } else { y };
+    for l in &lines {
+        ui.text_centered(l, cx, y, size, color);
+        y += step;
+    }
 }
 
 /// Découpe un texte en lignes de largeur `max_w` (mots entiers, sauts de ligne conservés).
