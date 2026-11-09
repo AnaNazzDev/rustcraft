@@ -24,6 +24,8 @@ pub struct View {
     pub icon: Option<String>,
     /// Décalage propre à l'entité (rotation des objets au sol).
     pub seed: f32,
+    /// Joueur : skin à utiliser.
+    pub skin: Option<crate::skins::Skin>,
 }
 
 /// Textures d'entités chargées dans l'atlas d'interface (nom → chemin).
@@ -116,6 +118,26 @@ fn humanoid(v: &View, thin: bool, wide_tex: bool, arms_forward: bool) -> Vec<Par
         // Jambes.
         Part { pivot: [-2.0, 12.0, 0.0], rot_x: -swing, cubes: vec![limb(-leg_x, 0.0, 12.0, [0.0, 16.0], None)] },
         Part { pivot: [2.0, 12.0, 0.0], rot_x: swing, cubes: vec![limb(leg_x - lw, 0.0, 12.0, [0.0, 16.0], Some([16.0, 48.0]))] },
+    ]
+}
+
+/// Joueur (PlayerModel) : couches de base et seconde couche (chapeau, veste, manches, jambières),
+/// bras de 3 pixels pour les skins fins.
+fn player(v: &View, slim: bool) -> Vec<Part> {
+    let swing = (v.limb * 0.6662).cos() * 1.4 * v.limb_amount;
+    let arm_swing = (v.limb * 0.6662).cos() * v.limb_amount;
+    let aw = if slim { 3.0 } else { 4.0 };
+    let layer = |from: [f32; 3], size: [f32; 3], uv: [f32; 2], outer: [f32; 2], inflate: f32| {
+        vec![cube(from, size, uv), Cube { inflate, ..cube(from, size, outer) }]
+    };
+    vec![
+        Part { pivot: [0.0, 24.0, 0.0], rot_x: v.pitch.to_radians(), cubes: layer([-4.0, 24.0, -4.0], [8.0, 8.0, 8.0], [0.0, 0.0], [32.0, 0.0], 0.5) },
+        Part { pivot: [0.0, 24.0, 0.0], rot_x: 0.0, cubes: layer([-4.0, 12.0, -2.0], [8.0, 12.0, 4.0], [16.0, 16.0], [16.0, 32.0], 0.25) },
+        // Bras droit (côté -X), bras gauche (+X).
+        Part { pivot: [-5.0, 22.0, 0.0], rot_x: arm_swing, cubes: layer([-4.0 - aw, 12.0, -2.0], [aw, 12.0, 4.0], [40.0, 16.0], [40.0, 32.0], 0.25) },
+        Part { pivot: [5.0, 22.0, 0.0], rot_x: -arm_swing, cubes: layer([4.0, 12.0, -2.0], [aw, 12.0, 4.0], [32.0, 48.0], [48.0, 48.0], 0.25) },
+        Part { pivot: [-2.0, 12.0, 0.0], rot_x: -swing, cubes: layer([-4.0, 0.0, -2.0], [4.0, 12.0, 4.0], [0.0, 16.0], [0.0, 32.0], 0.25) },
+        Part { pivot: [2.0, 12.0, 0.0], rot_x: swing, cubes: layer([0.0, 0.0, -2.0], [4.0, 12.0, 4.0], [16.0, 48.0], [0.0, 48.0], 0.25) },
     ]
 }
 
@@ -266,7 +288,13 @@ const SHADE: [f32; 6] = [0.5, 1.0, 0.8, 0.8, 0.6, 0.6];
 pub fn build(views: &[View], atlas: &UiAtlas, out: &mut (Vec<Vertex>, Vec<u32>)) {
     for v in views {
         let layers: Vec<(&str, Vec<Part>, [f32; 2])> = match v.kind {
-            "player" => vec![("entity/player", humanoid(v, false, true, false), [64.0, 64.0])],
+            "player" => {
+                let (tex, slim) = match &v.skin {
+                    Some(sk) if atlas.uv(&sk.sprite).is_some() => (sk.sprite.as_str(), sk.slim),
+                    _ => ("entity/player", false),
+                };
+                vec![(tex, player(v, slim), [64.0, 64.0])]
+            }
             "zombie" | "husk" | "drowned" => vec![(
                 match v.kind {
                     "husk" => "entity/husk",

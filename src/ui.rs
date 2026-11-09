@@ -29,6 +29,18 @@ impl UiAtlas {
         self.sprites.get(name).copied()
     }
 
+    /// Remplace le contenu d'un sprite (même taille) ; false s'il n'existe pas.
+    pub fn blit(&mut self, name: &str, img: &RgbaImage) -> bool {
+        let Some(uv) = self.uv(name) else { return false };
+        let (w, h) = (self.image.width() as f32, self.image.height() as f32);
+        let (x, y) = ((uv[0] * w).round() as i64, (uv[1] * h).round() as i64);
+        if ((uv[2] - uv[0]) * w).round() as u32 != img.width() || ((uv[3] - uv[1]) * h).round() as u32 != img.height() {
+            return false;
+        }
+        image::imageops::replace(&mut self.image, img, x, y);
+        true
+    }
+
     /// Petit atlas de secours (police 8×8 du domaine public), disponible avant le
     /// téléchargement du jeu : sert à afficher l'avancement et les erreurs de chargement.
     pub fn basic() -> UiAtlas {
@@ -80,7 +92,7 @@ impl UiAtlas {
         let mut white = RgbaImage::new(4, 4);
         white.pixels_mut().for_each(|p| *p = image::Rgba([255, 255, 255, 255]));
         pieces.push(("white".into(), white));
-        for s in ["hud/crosshair", "hud/hotbar", "hud/hotbar_selection", "hud/heart/full", "hud/heart/container", "hud/heart/half", "hud/food_full", "hud/food_empty", "hud/food_half", "hud/experience_bar_background", "hud/experience_bar_progress", "hud/heart/hardcore_full", "widget/button", "widget/button_highlighted"] {
+        for s in ["hud/crosshair", "hud/hotbar", "hud/hotbar_selection", "hud/heart/full", "hud/heart/container", "hud/heart/half", "hud/food_full", "hud/food_empty", "hud/food_half", "hud/experience_bar_background", "hud/experience_bar_progress", "hud/heart/hardcore_full", "widget/button", "widget/button_highlighted", "icon/ping_1", "icon/ping_2", "icon/ping_3", "icon/ping_4", "icon/ping_5", "icon/ping_unknown"] {
             if let Some(img) = res.read_png(&format!("minecraft/textures/gui/sprites/{s}.png")) {
                 pieces.push((s.to_string(), img));
             }
@@ -99,6 +111,14 @@ impl UiAtlas {
             if let Some(img) = res.read_png(&format!("minecraft/textures/{path}.png")) {
                 pieces.push((name.to_string(), img));
             }
+        }
+        for d in crate::skins::DEFAULTS {
+            if let Some(img) = res.read_png(&format!("minecraft/textures/entity/player/{d}.png")) {
+                pieces.push((format!("entity/player/{d}"), img));
+            }
+        }
+        for i in 0..crate::skins::SLOTS {
+            pieces.push((format!("skin/{i}"), RgbaImage::new(64, 64)));
         }
         if let Some(img) = res.read_png("minecraft/textures/gui/title/background/panorama_0.png") {
             pieces.push(("panorama".into(), image::imageops::resize(&img, 256, 256, image::imageops::FilterType::Triangle)));

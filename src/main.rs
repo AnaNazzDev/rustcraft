@@ -1,6 +1,6 @@
 //! Version PC (test) : `rustcraft` ouvre une fenêtre.
 //! Mode capture sans fenêtre (CI) :
-//! `rustcraft --shot out.png --server localhost:25565 --offline Bot --wait 20 [--yaw 0 --pitch 20] [--touch] [--menu]`
+//! `rustcraft --shot out.png --server localhost:25565 --offline Bot --wait 20 [--yaw 0 --pitch 20] [--touch] [--menu] [--tab tab.png]`
 
 use rustcraft::game::{Game, Screen};
 use rustcraft::render::{Renderer, Target};
@@ -97,6 +97,17 @@ fn shot(data: PathBuf, out: &str) -> anyhow::Result<()> {
     img.save(out)?;
     if g.screen != Screen::Game || !ok {
         anyhow::bail!("monde non affiché (voir la capture)");
+    }
+    if let Some(p) = arg("--tab") {
+        // Liste des joueurs (Tab).
+        g.show_tab = true;
+        for _ in 0..3 {
+            g.frame(&mut r);
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        let img = g.frame(&mut r).ok_or_else(|| anyhow::anyhow!("pas d'image"))?;
+        img.save(p)?;
+        g.show_tab = false;
     }
     if let Some(p) = arg("--inv") {
         // Écran d'inventaire, avec un objet pris en main (clic sur la 1re case de la barre).

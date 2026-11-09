@@ -51,6 +51,14 @@ enum Field {
     Chat,
 }
 
+/// Ligne de la liste des joueurs.
+struct TabEntry {
+    name: String,
+    skin: crate::skins::Skin,
+    latency: i32,
+    spectator: bool,
+}
+
 pub struct Loaded {
     pub reg: Arc<BlockRegistry>,
     pub ui: UiAtlas,
@@ -96,6 +104,10 @@ pub struct Game {
     pack_done_tx: mpsc::Sender<(String, anyhow::Result<PathBuf>)>,
     pack_done_rx: mpsc::Receiver<(String, anyhow::Result<PathBuf>)>,
     pack_status: Arc<Mutex<Option<String>>>,
+    skins: crate::skins::Skins,
+    /// Liste des joueurs affichée (Tab maintenu, ou bouton tactile).
+    pub show_tab: bool,
+    tab: Vec<TabEntry>,
     packs_dirty: bool,
     reloading: bool,
     // Saisie
@@ -208,6 +220,9 @@ impl Game {
             pack_done_tx,
             pack_done_rx,
             pack_status: Arc::new(Mutex::new(None)),
+            skins: Default::default(),
+            show_tab: false,
+            tab: Vec::new(),
             packs_dirty: false,
             reloading: false,
             focus: None,
@@ -333,7 +348,8 @@ impl Game {
     /// Entités visibles (sauf soi), positions relatives à `anchor`, interpolées entre deux ticks.
     fn gather_entities(&mut self, anchor: Vec3) -> Vec<crate::entities::View> {
         use azalea::ecs::prelude::{Entity, With, Without};
-        use azalea::entity::{dimensions::EntityDimensions, metadata::ItemItem, Dead, EntityKindComponent, LocalEntity, LookDirection, Position};
+        use azalea::entity::{dimensions::EntityDimensions, metadata::ItemItem, Dead, EntityKindComponent, EntityUuid, LocalEntity, LookDirection, Position};
+        use azalea::player::GameProfileComponent;
         use azalea::world::WorldName;
         let Some(client) = self.client() else {
             self.ents.clear();
@@ -342,11 +358,15 @@ impl Game {
         let min_y = client.world().map(|w| w.read().chunks.min_y()).unwrap_or(-64);
         let mut ecs = client.ecs.write();
         let me = ecs.get::<WorldName>(client.entity).cloned();
-        let mut q = ecs.query_filtered::<(Entity, &Position, &EntityKindComponent, &LookDirection, &EntityDimensions, &WorldName, Option<&ItemItem>), (Without<LocalEntity>, Without<Dead>, With<Position>)>();
+        let mut q = ecs.query_filtered::<
+            (Entity, &Position, &EntityKindComponent, &LookDirection, &EntityDimensions, &WorldName, Option<&ItemItem>, Option<&EntityUuid>, Option<&GameProfileComponent>),
+            (Without<LocalEntity>, Without<Dead>, With<Position>),
+        >();
+        self.skins.poll();
         let now = Instant::now();
         let mut seen = Vec::new();
         let mut out = Vec::new();
-        for (e, pos, kind, look, dims, world, item) in q.iter(&ecs) {
+        for (e, pos, kind, look, dims, world, item, uuid, profile) in q.iter(&ecs) {
             if Some(world) != me.as_ref() {
                 continue;
             }
@@ -370,8 +390,19 @@ impl Game {
             let t = (tr.at.elapsed().as_secs_f32() / 0.05).min(1.0);
             let ip = tr.prev.lerp(tr.cur, t);
             let light = crate::light::at(ip.x.floor() as i32, (ip.y + 0.5).floor() as i32, ip.z.floor() as i32, min_y);
+            let kind = kind.0.to_str().trim_start_matches("minecraft:");
+            let skin = if kind == "player" {
+                let uuid = profile.map(|p| p.uuid).or(uuid.map(|u| **u)).unwrap_or_default();
+                let custom = profile.and_then(|p| crate::skins::from_profile(&p.properties));
+                custom
+                    .and_then(|(url, slim)| self.skins.sprite(&url, &self.net.rt, &self.data).map(|sprite| crate::skins::Skin { sprite, slim }))
+                    .or_else(|| Some(crate::skins::default_for(uuid)))
+            } else {
+                None
+            };
             out.push(crate::entities::View {
-                kind: kind.0.to_str().trim_start_matches("minecraft:"),
+                kind,
+                skin,
                 pos: ip - anchor,
                 yaw: look.y_rot(),
                 pitch: look.x_rot(),
@@ -467,6 +498,7 @@ impl Game {
                     *self.reg_slot.lock() = Some(l.reg.clone());
                     self.loaded = Some(l);
                     self.ui_uploaded = false;
+                    self.skins.mark_all_dirty();
                     if self.screen == Screen::Loading {
                         self.screen = Screen::Menu;
                     }
@@ -484,7 +516,13 @@ impl Game {
             }
         }
         self.update_server_packs();
-        if let Some(l) = &self.loaded {
+        if self.show_tab {
+            self.tab = self.build_tab();
+        }
+        if let Some(l) = &mut self.loaded {
+            if self.skins.blit(&mut l.ui) {
+                self.ui_uploaded = false;
+            }
             if !self.ui_uploaded {
                 r.set_ui_atlas(&l.ui.image);
                 self.ui_uploaded = true;
@@ -809,6 +847,7 @@ impl Game {
             "chat" if down => self.open_chat(),
             "pause" if down => self.screen = Screen::Pause,
             "inv" if down => self.toggle_inventory(),
+            "tab" if down => self.show_tab = !self.show_tab,
             "inv_close" if down => self.close_inventory(),
             "inv_mode:1" if down => self.inv_mode = if self.inv_mode == 1 { 0 } else { 1 },
             "inv_mode:2" if down => self.inv_mode = if self.inv_mode == 2 { 0 } else { 2 },
@@ -1263,6 +1302,81 @@ impl Game {
         }
     }
 
+    fn build_tab(&mut self) -> Vec<TabEntry> {
+        let Some(client) = self.client() else { return Vec::new() };
+        let Ok(list) = client.tab_list() else { return Vec::new() };
+        let mut out: Vec<TabEntry> = list
+            .values()
+            .map(|p| {
+                let custom = crate::skins::from_profile(&p.profile.properties);
+                let skin = custom
+                    .and_then(|(url, slim)| self.skins.sprite(&url, &self.net.rt, &self.data).map(|sprite| crate::skins::Skin { sprite, slim }))
+                    .unwrap_or_else(|| crate::skins::default_for(p.uuid));
+                TabEntry {
+                    name: p.display_name.as_ref().map(|d| d.to_string()).unwrap_or_else(|| p.profile.name.clone()),
+                    skin,
+                    latency: p.latency,
+                    spectator: p.gamemode == azalea::GameMode::Spectator,
+                }
+            })
+            .collect();
+        // Comme le jeu : spectateurs en dernier, puis ordre alphabétique.
+        out.sort_by(|a, b| (a.spectator, a.name.to_lowercase()).cmp(&(b.spectator, b.name.to_lowercase())));
+        out
+    }
+
+    /// Liste des joueurs façon PlayerTabOverlay : colonnes de 20, tête, nom, ping.
+    fn draw_tab(&self, ui: &mut Ui) {
+        let (w, s) = (ui.width, ui.scale);
+        let (header, footer) = {
+            let st = self.net.state.lock();
+            (st.tab_header.clone(), st.tab_footer.clone())
+        };
+        let n = self.tab.len().max(1);
+        let cols = n.div_ceil(20);
+        let rows = n.div_ceil(cols);
+        let name_w = self.tab.iter().map(|e| ui.text_width(&e.name, 8.0 * s)).fold(0.0f32, f32::max);
+        let col_w = (9.0 * s + name_w + 13.0 * s + 4.0 * s).min((w - 20.0 * s) / cols as f32);
+        let lines = |t: &str| -> Vec<String> { t.lines().map(|l| l.to_string()).filter(|l| !l.trim().is_empty()).collect() };
+        let (hl, fl) = (lines(&header), lines(&footer));
+        let text_w = hl.iter().chain(fl.iter()).map(|l| ui.text_width(l, 8.0 * s)).fold(0.0f32, f32::max);
+        let total_w = (col_w * cols as f32 + (cols - 1) as f32 * 5.0 * s).max(text_w);
+        let x0 = w / 2.0 - total_w / 2.0;
+        let top = 10.0 * s;
+        let height = hl.len() as f32 * 9.0 * s + rows as f32 * 9.0 * s + fl.len() as f32 * 9.0 * s + 2.0 * s;
+        ui.fill(Rect::new(x0 - s, top - s, total_w + 2.0 * s, height + 2.0 * s), 0x00000080);
+        let mut y = top;
+        for l in &hl {
+            ui.text_centered(l, w / 2.0, y, 8.0 * s, 0xFFFFFFFF);
+            y += 9.0 * s;
+        }
+        let gx = w / 2.0 - (col_w * cols as f32 + (cols - 1) as f32 * 5.0 * s) / 2.0;
+        for (i, e) in self.tab.iter().enumerate() {
+            let (c, r) = (i / rows, i % rows);
+            let x = gx + c as f32 * (col_w + 5.0 * s);
+            let yy = y + r as f32 * 9.0 * s;
+            ui.fill(Rect::new(x, yy, col_w, 8.0 * s), 0xFFFFFF20);
+            let head = Rect::new(x, yy, 8.0 * s, 8.0 * s);
+            ui.sprite_src(&e.skin.sprite, [8.0, 8.0, 8.0, 8.0], 64.0, head, if e.spectator { 0xFFFFFF80 } else { 0xFFFFFFFF });
+            ui.sprite_src(&e.skin.sprite, [40.0, 8.0, 8.0, 8.0], 64.0, head, if e.spectator { 0xFFFFFF80 } else { 0xFFFFFFFF });
+            ui.text(&e.name, x + 9.0 * s, yy, 8.0 * s, if e.spectator { 0xAAAAAAFF } else { 0xFFFFFFFF }, true);
+            let ping = match e.latency {
+                l if l < 0 => "icon/ping_unknown",
+                l if l < 150 => "icon/ping_5",
+                l if l < 300 => "icon/ping_4",
+                l if l < 600 => "icon/ping_3",
+                l if l < 1000 => "icon/ping_2",
+                _ => "icon/ping_1",
+            };
+            ui.sprite(ping, Rect::new(x + col_w - 11.0 * s, yy, 10.0 * s, 8.0 * s), 0xFFFFFFFF);
+        }
+        y += rows as f32 * 9.0 * s + 2.0 * s;
+        for l in &fl {
+            ui.text_centered(l, w / 2.0, y, 8.0 * s, 0xFFFFFFFF);
+            y += 9.0 * s;
+        }
+    }
+
     fn draw_status(&self, ui: &mut Ui, client: &azalea::Client, hb: Rect) {
         use azalea::core::game_type::GameMode;
         let s = ui.scale;
@@ -1370,6 +1484,9 @@ impl Game {
                 ui.touch_button("close_chat", "Fermer", Rect::new(w - 140.0 * s, 4.0 * s, 66.0 * s, 18.0 * s), false);
             }
         }
+        if self.show_tab && self.screen == Screen::Game {
+            self.draw_tab(ui);
+        }
         // Infos (coordonnées, fps)
         let info = format!("{:.0} ips  XYZ {:.1} / {:.1} / {:.1}", self.fps, self.pos_cur.x, self.pos_cur.y - 1.62, self.pos_cur.z);
         ui.text(&info, 2.0 * s, 2.0 * s, 8.0 * s, 0xFFFFFFFF, true);
@@ -1399,6 +1516,7 @@ impl Game {
             // Haut d'écran : chat et pause.
             ui.touch_button("chat", "Chat", Rect::new(w / 2.0 - 60.0 * s, 4.0 * s, 56.0 * s, 16.0 * s), false);
             ui.touch_button("pause", "II", Rect::new(w - 24.0 * s, 4.0 * s, 20.0 * s, 16.0 * s), false);
+            ui.touch_button("tab", "Joueurs", Rect::new(w / 2.0 + 4.0 * s, 4.0 * s, 56.0 * s, 16.0 * s), self.show_tab);
         }
     }
 }

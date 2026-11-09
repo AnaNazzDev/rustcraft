@@ -35,6 +35,9 @@ pub struct NetState {
     pub pack_requests: Vec<crate::serverpack::PackRequest>,
     /// Retraits de packs demandés par le serveur (None = tous).
     pub pack_pops: Vec<Option<String>>,
+    /// Texte au-dessus et au-dessous de la liste des joueurs (Tab).
+    pub tab_header: String,
+    pub tab_footer: String,
 }
 
 pub type Shared = Arc<Mutex<NetState>>;
@@ -296,10 +299,18 @@ fn handle_event(st: &Shared, ev: Event) {
                     s.day_time = Some((c.total_ticks, c.rate, std::time::Instant::now()));
                 }
             }
+            ClientboundGamePacket::TabList(t) => {
+                s.tab_header = t.header.to_string();
+                s.tab_footer = t.footer.to_string();
+            }
             ClientboundGamePacket::ResourcePackPop(p) => {
                 s.pack_pops.push(p.id.map(|u| u.to_string()));
             }
             ClientboundGamePacket::Respawn(_) | ClientboundGamePacket::Login(_) => {
+                if matches!(&*p, ClientboundGamePacket::Login(_)) {
+                    s.tab_header.clear();
+                    s.tab_footer.clear();
+                }
                 crate::light::clear();
                 s.world_reset = true;
                 s.day_time = None;

@@ -11,6 +11,7 @@ pub mod models;
 pub mod net;
 pub mod render;
 pub mod serverpack;
+pub mod skins;
 pub mod ui;
 
 use game::Game;
@@ -86,6 +87,7 @@ impl App {
             KeyCode::Escape if down => g.escape(),
             KeyCode::KeyT | KeyCode::Enter if down => g.open_chat(),
             KeyCode::KeyE if down => g.toggle_inventory(),
+            KeyCode::Tab => g.show_tab = down,
             KeyCode::Slash if down => {
                 g.open_chat();
                 g.type_text("/");
