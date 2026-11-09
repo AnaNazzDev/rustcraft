@@ -22,6 +22,8 @@ pub struct NetState {
     pub chunks_unloaded: Vec<[i32; 2]>,
     /// Le monde a changé (connexion, réapparition, dimension) : tout jeter.
     pub world_reset: bool,
+    /// Nombre de paquets Login reçus (1 + changements de serveur derrière un proxy).
+    pub logins: u32,
     /// Code de connexion Microsoft à afficher.
     pub ms_code: Option<(String, String)>,
     pub ms_logged: Option<String>,
@@ -383,6 +385,8 @@ fn handle_event(st: &Shared, ev: Event) {
             }
             ClientboundGamePacket::Respawn(_) | ClientboundGamePacket::Login(_) => {
                 if matches!(&*p, ClientboundGamePacket::Login(_)) {
+                    s.logins += 1;
+                    log::info!("nouveau monde (Login n°{})", s.logins);
                     s.tab_header.clear();
                     s.tab_footer.clear();
                 }

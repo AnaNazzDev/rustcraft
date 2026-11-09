@@ -34,7 +34,8 @@ jobs:
           path: |
             rustcraft-data/versions
             ci/paper.jar
-          key: mc-26.2-v1
+            ci/velocity.jar
+          key: mc-26.2-v2
       - name: Serveur Paper 26.2 (hors ligne)
         run: bash ci/paper.sh
       - name: Captures
@@ -64,6 +65,16 @@ jobs:
           ./target/debug/rustcraft --shot sound.png --server localhost --offline Bot --wait 22 --size 320x200 --chat "/playsound minecraft:entity.cow.ambient master Bot ~ ~ ~ 1 1;/playsound minecraft:entity.pig.ambient master Bot ~4 ~ ~ 1 1;/playsound minecraft:block.note_block.harp master Bot ~-4 ~ ~ 1 1;/playsound minecraft:entity.cow.ambient master Bot ~ ~ ~ 1 1;/playsound minecraft:entity.chicken.ambient master Bot ~ ~ ~ 1 1" 2>&1 | grep -iE "audio|sons|son " | tail
           pkill -INT parec; sleep 1
           python3 -c "import array;a=array.array('h',open('sound.raw','rb').read());l=a[0::2];r=a[1::2];print('secondes',len(l)/44100,'crête G',max(map(abs,l),default=0),'crête D',max(map(abs,r),default=0),'non nuls',sum(1 for x in a if abs(x)>200))"
+      - name: Proxy Velocity + 2 Paper (changement de serveur)
+        continue-on-error: true
+        run: |
+          export WGPU_BACKEND=vulkan
+          bash ci/proxy.sh
+          ./target/debug/rustcraft --shot proxy-lobby.png --server localhost:25577 --offline Bot --wait 25 --pitch 20 --size 960x600 2>&1 | grep -vE "^\s*$" | tail -8
+          ./target/debug/rustcraft --shot proxy-b.png --server localhost:25577 --offline Bot --wait 20 --pitch 20 --size 960x600 --chat "/server factions" --after 25 2>&1 | grep -vE "^\s*$" | tail -12
+          # Retour au lobby (le pack doit revenir).
+          ./target/debug/rustcraft --shot proxy-back.png --server localhost:25577 --offline Bot --wait 20 --pitch 20 --size 960x600 --chat "/server factions;wait:20;/server lobby" --after 25 2>&1 | grep -vE "^\s*$" | tail -12
+          tail -15 ci/proxy.out
       - name: Journal serveur
         if: always()
         run: tail -30 ci/server/logs/latest.log || true

@@ -73,13 +73,23 @@ fn shot(data: PathBuf, out: &str) -> anyhow::Result<()> {
     }
     if let Some(cmds) = arg("--chat") {
         for c in cmds.split(';') {
+            // « wait:N » : laisse tourner le jeu N secondes entre deux commandes.
+            if let Some(n) = c.strip_prefix("wait:").and_then(|n| n.parse::<u64>().ok()) {
+                let t = Instant::now();
+                while t.elapsed() < Duration::from_secs(n) {
+                    g.frame(&mut r);
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                continue;
+            }
             if let Some(cl) = g.net.state.lock().client.clone() {
                 cl.chat(c.to_string());
             }
             std::thread::sleep(Duration::from_millis(500));
         }
         let t2 = Instant::now();
-        while t2.elapsed() < Duration::from_secs(5) {
+        let after: u64 = arg("--after").and_then(|v| v.parse().ok()).unwrap_or(5);
+        while t2.elapsed() < Duration::from_secs(after) {
             g.frame(&mut r);
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -91,7 +101,7 @@ fn shot(data: PathBuf, out: &str) -> anyhow::Result<()> {
     std::thread::sleep(Duration::from_millis(200));
     let img = g.frame(&mut r).ok_or_else(|| anyhow::anyhow!("pas d'image"))?;
     let st = g.net.state.lock();
-    eprintln!("écran={:?} connecté={} statut='{}' sections={} triangles={}", g.screen, st.connected, st.status, r.section_count(), r.triangles);
+    eprintln!("écran={:?} connecté={} statut='{}' sections={} triangles={} mondes={} packs={}", g.screen, st.connected, st.status, r.section_count(), r.triangles, st.logins, g.server_pack_count());
     let ok = st.connected && r.section_count() > 0;
     drop(st);
     img.save(out)?;

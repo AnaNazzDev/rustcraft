@@ -573,6 +573,10 @@ impl Game {
     }
 
     /// Packs du serveur : téléchargements, retraits, puis rechargement des ressources.
+    pub fn server_pack_count(&self) -> usize {
+        self.server_packs.len()
+    }
+
     fn update_server_packs(&mut self) {
         let (reqs, pops, connected) = {
             let mut s = self.net.state.lock();
