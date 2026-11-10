@@ -109,12 +109,25 @@ fn shot(data: PathBuf, out: &str) -> anyhow::Result<()> {
     }
     g.yaw = arg("--yaw").and_then(|v| v.parse().ok()).unwrap_or(0.0);
     g.pitch = arg("--pitch").and_then(|v| v.parse().ok()).unwrap_or(15.0);
+    let t3 = Instant::now();
     g.flush_meshes(&mut r, 60.0);
+    eprintln!("maillages finis en {:.1} s", t3.elapsed().as_secs_f32());
     g.frame(&mut r);
     std::thread::sleep(Duration::from_millis(200));
     let img = g.frame(&mut r).ok_or_else(|| anyhow::anyhow!("pas d'image"))?;
     let st = g.net.state.lock();
     eprintln!("écran={:?} connecté={} statut='{}' sections={} triangles={} mondes={} packs={}", g.screen, st.connected, st.status, r.section_count(), r.triangles, st.logins, g.server_pack_count());
+    if st.titles.title.is_some() || st.action_bar.is_some() {
+        eprintln!(
+            "titre={} depuis {:?} ({}/{}/{}), actionbar depuis {:?}",
+            st.titles.title.is_some(),
+            st.titles.start.map(|t| t.elapsed()),
+            st.titles.fade_in,
+            st.titles.stay,
+            st.titles.fade_out,
+            st.action_bar.as_ref().map(|a| a.1.elapsed())
+        );
+    }
     let ok = st.connected && r.section_count() > 0;
     drop(st);
     img.save(out)?;
