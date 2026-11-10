@@ -110,7 +110,9 @@ fn shot(data: PathBuf, out: &str) -> anyhow::Result<()> {
     g.yaw = arg("--yaw").and_then(|v| v.parse().ok()).unwrap_or(0.0);
     g.pitch = arg("--pitch").and_then(|v| v.parse().ok()).unwrap_or(15.0);
     let t3 = Instant::now();
-    g.flush_meshes(&mut r, 60.0);
+    // --flush N : attente maximale des maillages (0 = aucune, pour les affichages brefs comme l'actionbar).
+    let flush: f32 = arg("--flush").and_then(|v| v.parse().ok()).unwrap_or(60.0);
+    g.flush_meshes(&mut r, flush);
     eprintln!("maillages finis en {:.1} s", t3.elapsed().as_secs_f32());
     g.frame(&mut r);
     std::thread::sleep(Duration::from_millis(200));
