@@ -148,6 +148,8 @@ pub struct Game {
     anchor: Option<Vec3>,
     pending: HashSet<[i32; 3]>,
     in_flight: HashSet<[i32; 3]>,
+    /// Sections en file qu'on peut mailler tout de suite (à portée, lumière reçue).
+    pending_ready: usize,
     job_tx: mpsc::Sender<MeshJob>,
     done_rx: mpsc::Receiver<([i32; 3], Option<MeshData>)>,
     pos_prev: Vec3,
@@ -269,6 +271,7 @@ impl Game {
             anchor: None,
             pending: HashSet::new(),
             in_flight: HashSet::new(),
+            pending_ready: 0,
             job_tx,
             done_rx,
             pos_prev: Vec3::ZERO,
@@ -882,10 +885,12 @@ impl Game {
             // On attend la lumière du chunk avant de le mailler (elle arrive avec lui).
             keys.retain(|k| crate::light::has(k[0], k[2]));
             keys.sort_by_key(|k| (k[0] - pc[0]).pow(2) + (k[2] - pc[2]).pow(2) + (k[1] - pc[1]).pow(2));
+            self.pending_ready = keys.len();
             for k in keys.into_iter().take(max_in_flight - self.in_flight.len()) {
                 if self.in_flight.contains(&k) {
                     continue;
                 }
+                self.pending_ready -= 1;
                 self.pending.remove(&k);
                 self.in_flight.insert(k);
                 let _ = self.job_tx.send((k, world.clone(), anchor));
@@ -898,7 +903,12 @@ impl Game {
         let t0 = Instant::now();
         loop {
             self.update_world(r);
-            if (self.pending.is_empty() && self.in_flight.is_empty()) || t0.elapsed().as_secs_f32() > timeout_s {
+            // Les sections hors de portée ou sans lumière (bords du monde chargé) restent en
+            // file sans pouvoir être maillées : on ne les attend pas.
+            if self.pending.is_empty() {
+                self.pending_ready = 0;
+            }
+            if (self.pending_ready == 0 && self.in_flight.is_empty()) || t0.elapsed().as_secs_f32() > timeout_s {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
